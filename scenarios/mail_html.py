@@ -11,6 +11,65 @@ from managed.queue import GateError
 FIXTURE = Path(__file__).with_name('mail-html.json')
 
 
+def ordered_list_fixtures():
+    """Invented list shapes and their complete, independently specified projections."""
+    header = ('<div>On Tuesday, Cora Vale &lt;<a href="mailto:cora@example.invalid">'
+              'cora@example.invalid</a>&gt; wrote:</div>'
+              '<div><a href="https://example.invalid/map">Plot</a></div>')
+    projected = ('On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\n'
+                 'Plot<https://example.invalid/map>\n')
+    items = ('<li><p><strong>Seeds</strong> for the north bed.</p></li>'
+             '<li><p><strong>Water</strong> before sunrise.</p></li>'
+             '<li><p><strong>Soil</strong> beside the gate.</p></li>'
+             '<li><p><strong>Shade</strong> for the ferns.</p></li>')
+    words = ['Seeds for the north bed.', 'Water before sunrise.',
+             'Soil beside the gate.', 'Shade for the ferns.']
+    fixtures = []
+    for name, attrs, start in [('one', ' start="1"', 1), ('default', '', 1),
+                               ('three', ' start="3"', 3), ('zero', ' start="0"', 0),
+                               ('decimal-type', ' type="1" start="+009"', 9),
+                               ('entity-start-type', ' type="&#49;" start="&#51;"', 3),
+                               ('nine-digit-limit', ' start="999999999"', 999999999),
+                               ('normalized-nine-digit-limit', ' start="+000999999999"', 999999999),
+                               ('unicode-reversed-name', ' reversed\u00a0', 1),
+                               ('unicode-value-name', ' start="3"', 3)]:
+        marked = '\n'.join(f'{start + i}. {text}' for i, text in enumerate(words))
+        content = items.replace('<li>', '<li value\u00a0>') if name == 'unicode-value-name' else items
+        fixtures.append((name, header + f'<ol{attrs}>' + content + '</ol>', projected + marked))
+    for name, attrs in [('alphabetic', ' type="a"'), ('reversed', ' reversed'),
+                         ('reversed-false', ' reversed="false"'), ('negative', ' start="-1"'),
+                         ('fraction', ' start="1.5"'), ('empty', ' start=""'),
+                         ('non-integer', ' start="seed"'), ('bare-start', ' start'),
+                         ('duplicate-start', ' start="1" start="3"'),
+                         ('large', ' start="99999999999999999999"'),
+                         ('over-long-start', ' start="' + '9' * 8000 + '"'),
+                         ('ten-digit-start', ' start="1000000000"'),
+                         ('unicode-start-value', ' start=3\u00a0'),
+                         ('unicode-type-value', ' type=1\u00a0')]:
+        fixtures.append((name, header + f'<ol{attrs}>' + items + '</ol>', projected + '\n'.join(words)))
+    for name, index, attr in [('first-value', 0, 'value="7"'), ('late-value', 2, 'value="7"'),
+                              ('first-type-a', 0, 'type="a"'), ('late-type-a', 2, 'type="a"'),
+                              ('late-type-one', 2, 'type="1"'), ('late-type-empty', 2, 'type=""'),
+                              ('late-type-bare', 2, 'type')]:
+        parts = items.split('<li>')[1:]
+        parts[index] = ' ' + attr + '>' + parts[index]
+        content = ''.join(('<li' if i == index else '<li>') + part for i, part in enumerate(parts))
+        fixtures.append((name, header + '<ol>' + content + '</ol>', projected + '\n'.join(words)))
+    for name, content, marked in [
+            ('ol-in-ul', '<ul><li>Garden<ol start="3"><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ul>',
+             '* Garden\n3. Seeds\n4. Water\n* Gate'),
+            ('ul-in-ol', '<ol><li>Garden<ul><li>Seeds</li><li>Water</li></ul></li><li>Gate</li></ol>',
+             '1. Garden\n* Seeds\n* Water\n2. Gate'),
+            ('ol-in-ol', '<ol start="3"><li>Garden<ol><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ol>',
+             '3. Garden\n1. Seeds\n2. Water\n4. Gate'),
+            ('unsupported-parent', '<ol type="a"><li>Garden<ul><li>Seeds</li></ul></li><li>Gate</li></ol>',
+             'Garden\n* Seeds\nGate'),
+            ('unsupported-inner', '<ol><li>Garden<ol reversed><li>Seeds</li></ol></li><li>Gate</li></ol>',
+             '1. Garden\nSeeds\n2. Gate')]:
+        fixtures.append((name, header + content, projected + marked))
+    return fixtures
+
+
 def execute(case):
     value = case['input']
     try:
@@ -120,6 +179,21 @@ def extract():
         prefix = 'Reviewed.' + boundary + mail_html.QUOTE_SEPARATOR + '\nFrom:\nSent:\nTo:\nSubject: Topic\n\n'
         case('quoted-' + name, 'quote-match', source=source, source_text=plain,
              text=prefix + observed, expected='Reviewed.', **settings)
+
+    for name, content, marked in ordered_list_fixtures():
+        quoted('ordered-' + name, content, marked, marked)
+        case('quoted-ordered-' + name + '-candidates', 'quote-suffixes',
+             source={'subject': 'Topic', 'body': {'contentType': 'html', 'content': content}},
+             source_text=marked)
+        quoted('ordered-' + name + '-missing-target', content,
+               marked.replace('<mailto:cora@example.invalid>', ''),
+               marked.replace('<mailto:cora@example.invalid>', ''))
+    content, marked = ordered_list_fixtures()[0][1:]
+    wrong = marked.replace('1. Seeds', '2. Seeds')
+    quoted('ordered-wrong-number', content, wrong, wrong)
+    for name, attrs in [('type-a', 'type="a"'), ('reversed', 'reversed'),
+                         ('start-negative', 'start="-1"'), ('start-no', 'start="no"')]:
+        quoted('ordered-unsupported-marked-' + name, content.replace('start="1"', attrs), marked, marked)
 
     items = ('<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul>'
              '<div><a href="https://example.invalid/map">Map</a></div>')

@@ -324,6 +324,2016 @@
     "expected": false
   },
   {
+    "id": "quoted-ordered-one",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-one-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n1. Seeds for the north bed.\n\n2. Water before sunrise.\n\n3. Soil beside the gate.\n\n4. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-one-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-default",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-default-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n1. Seeds for the north bed.\n\n2. Water before sunrise.\n\n3. Soil beside the gate.\n\n4. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-default-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-three",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-three-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n3. Seeds for the north bed.\n\n4. Water before sunrise.\n\n5. Soil beside the gate.\n\n6. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-three-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-zero",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"0\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n0. Seeds for the north bed.\n1. Water before sunrise.\n2. Soil beside the gate.\n3. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n0. Seeds for the north bed.\n1. Water before sunrise.\n2. Soil beside the gate.\n3. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-zero-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"0\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n0. Seeds for the north bed.\n1. Water before sunrise.\n2. Soil beside the gate.\n3. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n0. Seeds for the north bed.\n1. Water before sunrise.\n2. Soil beside the gate.\n3. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n0. Seeds for the north bed.\n\n1. Water before sunrise.\n\n2. Soil beside the gate.\n\n3. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-zero-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"0\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n0. Seeds for the north bed.\n1. Water before sunrise.\n2. Soil beside the gate.\n3. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n0. Seeds for the north bed.\n1. Water before sunrise.\n2. Soil beside the gate.\n3. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-decimal-type",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"1\" start=\"+009\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n9. Seeds for the north bed.\n10. Water before sunrise.\n11. Soil beside the gate.\n12. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n9. Seeds for the north bed.\n10. Water before sunrise.\n11. Soil beside the gate.\n12. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-decimal-type-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"1\" start=\"+009\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n9. Seeds for the north bed.\n10. Water before sunrise.\n11. Soil beside the gate.\n12. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n9. Seeds for the north bed.\n10. Water before sunrise.\n11. Soil beside the gate.\n12. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n9. Seeds for the north bed.\n\n10. Water before sunrise.\n\n11. Soil beside the gate.\n\n12. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-decimal-type-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"1\" start=\"+009\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n9. Seeds for the north bed.\n10. Water before sunrise.\n11. Soil beside the gate.\n12. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n9. Seeds for the north bed.\n10. Water before sunrise.\n11. Soil beside the gate.\n12. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-entity-start-type",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"&#49;\" start=\"&#51;\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-entity-start-type-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"&#49;\" start=\"&#51;\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n3. Seeds for the north bed.\n\n4. Water before sunrise.\n\n5. Soil beside the gate.\n\n6. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-entity-start-type-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"&#49;\" start=\"&#51;\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-nine-digit-limit",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-nine-digit-limit-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n999999999. Seeds for the north bed.\n\n1000000000. Water before sunrise.\n\n1000000001. Soil beside the gate.\n\n1000000002. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-nine-digit-limit-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-normalized-nine-digit-limit",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"+000999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-normalized-nine-digit-limit-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"+000999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n999999999. Seeds for the north bed.\n\n1000000000. Water before sunrise.\n\n1000000001. Soil beside the gate.\n\n1000000002. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-normalized-nine-digit-limit-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"+000999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n999999999. Seeds for the north bed.\n1000000000. Water before sunrise.\n1000000001. Soil beside the gate.\n1000000002. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unicode-reversed-name",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-unicode-reversed-name-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n1. Seeds for the north bed.\n\n2. Water before sunrise.\n\n3. Soil beside the gate.\n\n4. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-unicode-reversed-name-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unicode-value-name",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li value ><p><strong>Seeds</strong> for the north bed.</p></li><li value ><p><strong>Water</strong> before sunrise.</p></li><li value ><p><strong>Soil</strong> beside the gate.</p></li><li value ><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-unicode-value-name-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li value ><p><strong>Seeds</strong> for the north bed.</p></li><li value ><p><strong>Water</strong> before sunrise.</p></li><li value ><p><strong>Soil</strong> beside the gate.</p></li><li value ><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\n3. Seeds for the north bed.\n\n4. Water before sunrise.\n\n5. Soil beside the gate.\n\n6. Shade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-unicode-value-name-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li value ><p><strong>Seeds</strong> for the north bed.</p></li><li value ><p><strong>Water</strong> before sunrise.</p></li><li value ><p><strong>Soil</strong> beside the gate.</p></li><li value ><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Seeds for the north bed.\n4. Water before sunrise.\n5. Soil beside the gate.\n6. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-alphabetic",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"a\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-alphabetic-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"a\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-alphabetic-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"a\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-reversed",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-reversed-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-reversed-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-reversed-false",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed=\"false\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-reversed-false-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed=\"false\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-reversed-false-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed=\"false\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-negative",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"-1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-negative-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"-1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-negative-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"-1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-fraction",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1.5\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-fraction-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1.5\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-fraction-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1.5\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-empty",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-empty-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-empty-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-non-integer",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"seed\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-non-integer-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"seed\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-non-integer-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"seed\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-bare-start",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-bare-start-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-bare-start-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-duplicate-start",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1\" start=\"3\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-duplicate-start-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1\" start=\"3\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-duplicate-start-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1\" start=\"3\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-large",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"99999999999999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-large-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"99999999999999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-large-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"99999999999999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-over-long-start",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-over-long-start-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-over-long-start-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-ten-digit-start",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1000000000\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-ten-digit-start-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1000000000\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-ten-digit-start-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1000000000\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unicode-start-value",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=3 ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-unicode-start-value-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=3 ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-unicode-start-value-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=3 ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unicode-type-value",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=1 ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-unicode-type-value-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=1 ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-unicode-type-value-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=1 ><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-first-value",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li value=\"7\"><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-first-value-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li value=\"7\"><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-first-value-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li value=\"7\"><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-late-value",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li value=\"7\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-late-value-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li value=\"7\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-late-value-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li value=\"7\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-first-type-a",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li type=\"a\"><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-first-type-a-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li type=\"a\"><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-first-type-a-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li type=\"a\"><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-late-type-a",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"a\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-late-type-a-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"a\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-late-type-a-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"a\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-late-type-one",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"1\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-late-type-one-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"1\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-late-type-one-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"1\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-late-type-empty",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-late-type-empty-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-late-type-empty-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type=\"\"><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-late-type-bare",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-late-type-bare-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n\nSeeds for the north bed.\n\nWater before sunrise.\n\nSoil beside the gate.\n\nShade for the ferns."
+    ]
+  },
+  {
+    "id": "quoted-ordered-late-type-bare-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li type><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nSeeds for the north bed.\nWater before sunrise.\nSoil beside the gate.\nShade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-ol-in-ul",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ul><li>Garden<ol start=\"3\"><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ul>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n* Garden\n3. Seeds\n4. Water\n* Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n* Garden\n3. Seeds\n4. Water\n* Gate",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-ol-in-ul-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ul><li>Garden<ol start=\"3\"><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ul>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n* Garden\n3. Seeds\n4. Water\n* Gate"
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n* Garden\n3. Seeds\n4. Water\n* Gate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\nGarden\nSeeds\nWater\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\nSeeds\nWater\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n* Garden\nSeeds\nWater\n* Gate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n* Garden\n3. Seeds\n4. Water\n* Gate"
+    ]
+  },
+  {
+    "id": "quoted-ordered-ol-in-ul-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ul><li>Garden<ol start=\"3\"><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ul>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n* Garden\n3. Seeds\n4. Water\n* Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n* Garden\n3. Seeds\n4. Water\n* Gate",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-ul-in-ol",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li>Garden<ul><li>Seeds</li><li>Water</li></ul></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\n* Seeds\n* Water\n2. Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\n* Seeds\n* Water\n2. Gate",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-ul-in-ol-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li>Garden<ul><li>Seeds</li><li>Water</li></ul></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\n* Seeds\n* Water\n2. Gate"
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\n* Seeds\n* Water\n2. Gate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\nGarden\nSeeds\nWater\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\nSeeds\nWater\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\n* Water\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\n* Seeds\n* Water\n2. Gate"
+    ]
+  },
+  {
+    "id": "quoted-ordered-ul-in-ol-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li>Garden<ul><li>Seeds</li><li>Water</li></ul></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Garden\n* Seeds\n* Water\n2. Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Garden\n* Seeds\n* Water\n2. Gate",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-ol-in-ol",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li>Garden<ol><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Garden\n1. Seeds\n2. Water\n4. Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Garden\n1. Seeds\n2. Water\n4. Gate",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-ol-in-ol-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li>Garden<ol><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Garden\n1. Seeds\n2. Water\n4. Gate"
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Garden\n1. Seeds\n2. Water\n4. Gate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\nGarden\nSeeds\nWater\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\nSeeds\nWater\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n3. Garden\n1. Seeds\n2. Water\n4. Gate"
+    ]
+  },
+  {
+    "id": "quoted-ordered-ol-in-ol-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"3\"><li>Garden<ol><li>Seeds</li><li>Water</li></ol></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Garden\n1. Seeds\n2. Water\n4. Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n3. Garden\n1. Seeds\n2. Water\n4. Gate",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unsupported-parent",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"a\"><li>Garden<ul><li>Seeds</li></ul></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\nGate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\nGate",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-unsupported-parent-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"a\"><li>Garden<ul><li>Seeds</li></ul></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\nGate"
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\nGarden\nSeeds\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\nSeeds\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\nGate"
+    ]
+  },
+  {
+    "id": "quoted-ordered-unsupported-parent-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"a\"><li>Garden<ul><li>Seeds</li></ul></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\nGate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\nGarden\n* Seeds\nGate",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unsupported-inner",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li>Garden<ol reversed><li>Seeds</li></ol></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\nSeeds\n2. Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\nSeeds\n2. Gate",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-ordered-unsupported-inner-candidates",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li>Garden<ol reversed><li>Seeds</li></ol></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\nSeeds\n2. Gate"
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\nSeeds\n2. Gate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot\nGarden\nSeeds\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\nGarden\nSeeds\nGate",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Garden\nSeeds\n2. Gate"
+    ]
+  },
+  {
+    "id": "quoted-ordered-unsupported-inner-missing-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol><li>Garden<ol reversed><li>Seeds</li></ol></li><li>Gate</li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Garden\nSeeds\n2. Gate",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid> wrote:\nPlot<https://example.invalid/map>\n1. Garden\nSeeds\n2. Gate",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-wrong-number",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n2. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n2. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unsupported-marked-type-a",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol type=\"a\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unsupported-marked-reversed",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol reversed><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unsupported-marked-start-negative",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"-1\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-ordered-unsupported-marked-start-no",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>On Tuesday, Cora Vale &lt;<a href=\"mailto:cora@example.invalid\">cora@example.invalid</a>&gt; wrote:</div><div><a href=\"https://example.invalid/map\">Plot</a></div><ol start=\"no\"><li><p><strong>Seeds</strong> for the north bed.</p></li><li><p><strong>Water</strong> before sunrise.</p></li><li><p><strong>Soil</strong> beside the gate.</p></li><li><p><strong>Shade</strong> for the ferns.</p></li></ol>"
+        }
+      },
+      "source_text": "On Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nOn Tuesday, Cora Vale <cora@example.invalid<mailto:cora@example.invalid>> wrote:\nPlot<https://example.invalid/map>\n1. Seeds for the north bed.\n2. Water before sunrise.\n3. Soil beside the gate.\n4. Shade for the ferns.",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
     "id": "quoted-list-link-single-break",
     "op": "quote-match",
     "input": {
@@ -493,7 +2503,8 @@
       "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOutside\nAfter empty item\n* Map<https://example.invalid/map>\nDetails\nStep\n* End",
       "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\nMap\n\nDetails\n\nStep\nEnd",
       "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\nMap<https://example.invalid/map>\n\nDetails\n\nStep\nEnd",
-      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\n* Map<https://example.invalid/map>\n\nDetails\n\nStep\n* End"
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\n* Map<https://example.invalid/map>\n\nDetails\n\nStep\n* End",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\n* Map<https://example.invalid/map>\n\nDetails\n\n1. Step\n* End"
     ]
   },
   {

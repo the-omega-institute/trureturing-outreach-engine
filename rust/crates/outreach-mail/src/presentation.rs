@@ -433,6 +433,31 @@ pub(crate) fn opens_element(token: &str) -> bool {
         .is_some_and(|tag| !tag.closing && !tag.self_closing && tag.end == token.len())
 }
 
+/// Read decoded attributes with the same boundaries as the fragment filter.
+pub(crate) fn element_attributes(token: &str) -> Option<Vec<(String, String)>> {
+    let tag = fragment_tag(token, 0)?;
+    if tag.closing || tag.end != token.len() {
+        return None;
+    }
+    Some(
+        tag.attrs
+            .iter()
+            .map(|attr| {
+                let raw = attr.value;
+                let value = if raw.starts_with(['"', '\'']) {
+                    &raw[1..raw.len() - 1]
+                } else {
+                    raw
+                };
+                (
+                    attr.name.to_ascii_lowercase(),
+                    crate::html_text::unescape(value),
+                )
+            })
+            .collect(),
+    )
+}
+
 /// Read the actual, filtered attribute with the fragment tokenizer. Decode
 /// entities once and preserve case throughout the URL, including its path.
 pub(crate) fn anchor_href(token: &str) -> Option<String> {

@@ -448,6 +448,133 @@ class MailHTMLTests(unittest.TestCase):
         self.assertFalse(letter_matches(marked.replace('* Blue', 'Blue'), 'Letter',
                                         html_letter=True, quote_suffixes=suffixes))
 
+    def test_ordered_list_fixture_projections_preserve_targets(self):
+        from scenarios.mail_html import ordered_list_fixtures
+        for name, fragment, marked in ordered_list_fixtures():
+            with self.subTest(name=name):
+                self.assertTrue(plain_quote_matches(fragment, marked))
+                # Even a matching plain source cannot vouch for a removed target.
+                self.assertFalse(plain_quote_matches(fragment, marked.replace('<mailto:cora@example.invalid>', '')))
+
+    def test_ordered_list_requires_new_html_candidate_and_exact_numbers(self):
+        from scenarios.mail_html import ordered_list_fixtures
+        fragment, marked = ordered_list_fixtures()[0][1:]
+        suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, marked)
+        actual = 'Letter' + suffixes[0]
+        self.assertEqual(len(suffixes), 4)
+        self.assertFalse(letter_matches(actual, 'Letter', html_letter=True, quote_suffixes=suffixes[:-1]))
+        self.assertTrue(letter_matches(actual, 'Letter', html_letter=True, quote_suffixes=suffixes))
+        for original, changed in [('1. Seeds', '2. Seeds'), ('2. Water', '3. Water'),
+                                   ('1. Seeds', 'Seeds'), ('Seeds for', 'Seeds changed for')]:
+            with self.subTest(changed=changed):
+                self.assertFalse(plain_quote_matches(fragment, marked.replace(original, changed)))
+        # Opening <p> breaks precede the marker; it shares the first visible line.
+        self.assertIn('\n\n1. Seeds for the north bed.\n\n2. Water', suffixes[-1])
+
+    def test_ordered_unsupported_shapes_invalidate_the_whole_list(self):
+        for attrs, items in [
+                ('type="a"', '<li>Seeds</li><li>Water</li>'),
+                ('type="I"', '<li>Seeds</li><li>Water</li>'),
+                ('reversed', '<li>Seeds</li><li>Water</li>'),
+                ('start="-1"', '<li>Seeds</li><li>Water</li>'),
+                ('start="1.5"', '<li>Seeds</li><li>Water</li>'),
+                ('start="no"', '<li>Seeds</li><li>Water</li>'),
+                ('start="1000000000"', '<li>Seeds</li><li>Water</li>'),
+                ('', '<li value="1">Seeds</li><li>Water</li>'),
+                ('', '<li>Seeds</li><li value="2">Water</li>'),
+                ('', '<li type="a">Seeds</li><li>Water</li>'),
+                ('', '<li>Seeds</li><li type="1">Water</li>'),
+                ('', '<li>Seeds</li><li type="">Water</li>'),
+                ('', '<li>Seeds</li><li type>Water</li>')]:
+            with self.subTest(attrs=attrs, items=items):
+                fragment = f'<ol {attrs}>' + items + '</ol><a href="mailto:cora@example.invalid">Cora</a>'
+                suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, 'Different.')
+                self.assertEqual(len(suffixes), 3)
+                self.assertFalse(plain_quote_matches(fragment, '1. Seeds\n2. Water\nCora<mailto:cora@example.invalid>'))
+
+    def test_ordered_start_limit_applies_after_decimal_normalization(self):
+        for start, first, second in [('999999999', 999999999, 1000000000),
+                                      ('+000999999999', 999999999, 1000000000),
+                                      ('0' * 8000 + '9', 9, 10), ('0' * 8000, 0, 1)]:
+            with self.subTest(start_length=len(start)):
+                fragment = f'<ol start="{start}"><li>Seeds</li><li>Water</li></ol>'
+                fragment += '<a href="mailto:cora@example.invalid">Cora</a>'
+                self.assertTrue(plain_quote_matches(fragment,
+                    f'{first}. Seeds\n{second}. Water\nCora<mailto:cora@example.invalid>'))
+
+    def test_long_ordered_start_with_many_items_has_linear_candidate_size(self):
+        sizes = []
+        for count in (4000, 8000):
+            fragment = '<ol start="' + '9' * 8000 + '">' + '<li>Seed</li>' * count + '</ol>'
+            fragment += '<a href="mailto:cora@example.invalid">Cora</a>'
+            self.assertLess(len(fragment.encode()), DEFAULT_MAX_QUOTED_HTML_BYTES)
+            suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, 'Different.')
+            self.assertEqual(len(suffixes), 3)
+            self.assertTrue(suffixes[-1].endswith('Seed\n' * count + 'Cora<mailto:cora@example.invalid>'))
+            size = sum(len(candidate.encode()) for candidate in suffixes)
+            self.assertLessEqual(size, 3 * len(fragment.encode()) + 1024)
+            sizes.append(size)
+        self.assertLessEqual(sizes[1], 2 * sizes[0])
+
+    def test_ordered_attributes_use_ascii_token_boundaries_and_decode_once(self):
+        for space in ('\u00a0', '\u2003', '\u2028', '\x1c'):
+            for attrs, item_attrs, numbered in [
+                    (f'start=3{space}', '', False), (f'type=1{space}', '', False),
+                    (f'reversed{space}', '', True), ('start=3', f'value{space}', True),
+                    ('start=3', f'data=x{space}type', True),
+                    ('type="&#49;" start="&#51;"', '', True),
+                    ('type="&amp;#49;" start="&#51;"', '', False)]:
+                with self.subTest(space=repr(space), attrs=attrs, item_attrs=item_attrs):
+                    fragment = f'<ol {attrs}><li>Seeds</li><li {item_attrs}>Water</li></ol>'
+                    fragment += '<a href="mailto:cora@example.invalid">Cora</a>'
+                    suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, 'Different.')
+                    self.assertEqual(len(suffixes), 4 if numbered else 3)
+                    if numbered:
+                        first = 1 if attrs.startswith('reversed') else 3
+                        self.assertTrue(suffixes[-1].endswith(
+                            f'{first}. Seeds\n{first + 1}. Water\nCora<mailto:cora@example.invalid>'))
+
+    def test_mixed_lists_keep_the_previous_unordered_only_candidate(self):
+        fragment = '<ul><li>Garden<ol><li>Seeds</li></ol></li><li>Gate</li></ul>'
+        fragment += '<a href="mailto:cora@example.invalid">Cora</a>'
+        old = '* Garden\nSeeds\n* Gate\nCora<mailto:cora@example.invalid>'
+        combined = old.replace('\nSeeds', '\n1. Seeds')
+        self.assertTrue(plain_quote_matches(fragment, old))
+        self.assertTrue(plain_quote_matches(fragment, combined))
+        suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, old)
+        self.assertIn(old, suffixes[-2])
+        self.assertIn(combined, suffixes[-1])
+
+    def test_ordered_spacer_marker_and_split_link_candidate_order(self):
+        target, url = 'https://example.invalid/seed', 'https://example.invalid/iris'
+        fragment = ('<div>Guide</div><ol><li>&nbsp;<span>X</span></li>'
+                    f'<li>&nbsp;<a href="{target}"></a><a href="{url}">{url}</a></li>'
+                    '<li><a href="https://example.invalid/map">Map</a></li></ol>')
+        prefix, attached = f'<{target}> {url}', 'Map<https://example.invalid/map>'
+        marked = f'Guide\n1. X\n2. {prefix}\n3. {attached}'
+        self.assertTrue(plain_quote_matches(fragment, marked))
+        self.assertFalse(plain_quote_matches(fragment, marked.replace(f'2. <{target}>', f'<{target}> 2.')))
+        self.assertFalse(plain_quote_matches(fragment, marked.replace('<https://example.invalid/map>', '')))
+        suffixes = quote_suffixes({'body': {'contentType': 'html', 'content': fragment}}, marked)
+        self.assertEqual([s.partition('Guide\n')[2] for s in suffixes[1:]], [
+            f'X\n{url}\nMap', f'X\n{url}\n{attached}', f'\nX\n\n{prefix}\n{attached}',
+            f'1. X\n2. {url}\n3. {attached}', f'\n1. X\n\n2. {prefix}\n3. {attached}'])
+
+    def test_ordered_quote_at_creation_and_fresh_recovery(self):
+        from scenarios.mail_html import ordered_list_fixtures
+        fragment, marked = ordered_list_fixtures()[0][1:]
+        self.graph.inbound_html = fragment
+        self.graph.inbound['body']['content'] = marked
+        suffixes = quote_suffixes(self.graph.inbound | {'body': {'contentType': 'html', 'content': fragment}}, marked)
+        text = self.packet['body'] + suffixes[0]
+        with patch('test_reply_threading.exchange_text', return_value=text):
+            draft = self.box.create_draft(self.packet, 'ordered-quote', quote_source=True)
+        fresh = mailbox.GraphMailbox(self.graph, self.box.settings)
+        self.assertTrue(fresh.matches(draft, self.packet))
+        for changed in (text.replace('1. Seeds', '2. Seeds'), text.replace('<mailto:cora@example.invalid>', '')):
+            draft['body']['content'] = changed
+            self.assertFalse(fresh.matches(draft, self.packet))
+
     def test_hidden_list_tags_leave_pending_markers_alone(self):
         # Exercise the parser directly, before the normal fragment filter removes the head.
         html = '<head><ul><li></head>Outside<ul><li><head></li></ul></head>Water</li><li>Soil'

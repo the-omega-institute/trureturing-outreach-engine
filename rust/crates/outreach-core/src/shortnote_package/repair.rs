@@ -82,25 +82,63 @@ pub(crate) struct Rules {
     pub(super) pronouns: bool,
 }
 
+// A list contains at least two distinct forms. Stop at the first prose
+// word so "him about her paper" cannot count as two examples.
+fn pronoun_list(object: &str) -> bool {
+    let mut first = None;
+    for word in object.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        match word {
+            "he" | "his" | "she" | "her" | "him" | "hers" => {
+                if first.is_some_and(|previous| previous != word) {
+                    return true;
+                }
+                first = Some(word);
+            }
+            "" | "and" | "or" => (),
+            _ => break,
+        }
+    }
+    false
+}
+
 fn prohibits_pronouns(note: &Value) -> Result<bool> {
-    let prohibition = regex(r"(?i)\b(?:never|do\s+not|don['’]t|avoid)\b")?;
-    let gendered = regex(r"(?i)\bgendered\s+(?:third[-\s]+person\s+)?pronouns?\b")?;
-    let words = regex(r"(?i)\b(?:he|his|she|her|him|hers)\b")?;
-    // A directive cannot borrow a list of words from another instruction
-    // or from an unrelated sentence in the same instruction.
+    let abbreviations = regex(r"\b(?:e\.g|i\.e)\.")?;
+    let gendered = r"gendered\s+(?:third[-\s]+person\s+)?pronouns?\b";
+    let declaration = regex(&format!(
+        r"\b(?:no\s+{gendered}|{gendered}\s+(?:are|is)\s+(?:not\s+allowed|forbidden)\b)"
+    ))?;
+    // Match the lead-in to the prohibited wording, including the person
+    // in "call the author ..." or "refer to the author as ...".
+    let person = r"\s+(?:(?:an?|the|any)\s+)?\w+";
+    let reference = r"\b.*?\b(?:as|with|by|using)";
+    let prohibition = regex(&format!(
+        r"(?sx)\b(?:
+            (?:never|(?:do|must)\s+not|don['’]t)\s+(?:use|write|refer{reference}|call{person})
+          | avoid(?:\s+(?:using|writing|referring{reference}|calling{person}))?
+          | use\s+surnames\s*,\s*not | rather\s+than
+        )\b"
+    ))?;
+    let category = regex(&format!(r"^\W*(?:(?:a|any|the)\s+)?{gendered}"))?;
+    let target = |text: &str| category.is_match(text) || pronoun_list(text);
+    let examples = regex(r"\b(?:words?|forms?|pronouns?|such\s+as|like|for\s+example)\b")?;
+    // Keep examples with their directive, without borrowing a list from
+    // another instruction or a different sentence.
     Ok(array(&note["uplift_round"]["required_repairs"])
         .iter()
         .chain(array(&note["reader_acceptance"]["checklist"]))
-        .flat_map(|line| s(line).split(['.', '!', '?']))
-        .any(|sentence| {
-            if !prohibition.is_match(sentence) {
-                return false;
-            }
-            let mut listed = words.find_iter(sentence);
-            gendered.is_match(sentence)
-                || listed.next().is_some_and(|first| {
-                    listed.any(|word| !word.as_str().eq_ignore_ascii_case(first.as_str()))
-                })
+        .any(|line| {
+            let line = s(line).to_ascii_lowercase();
+            let line = abbreviations.replace_all(&line, " for example ");
+            line.split(['.', '!', '?', ';']).any(|clause| {
+                declaration.is_match(clause)
+                    || prohibition.find_iter(clause).any(|verb| {
+                        let object = &clause[verb.end()..];
+                        target(object)
+                            || examples
+                                .find_iter(object)
+                                .any(|intro| target(&object[intro.end()..]))
+                    })
+            })
         }))
 }
 
@@ -211,6 +249,24 @@ mod tests {
             ("Avoid first-person pronouns.", false),
             ("Do not replace pronouns in quotations.", false),
             ("Do not quote. The sample uses he or she.", false),
+            ("Do not contact the author until he or she replies.", false),
+            (
+                "Do not reproduce the passage where he thanks his advisor.",
+                false,
+            ),
+            ("Do not use the passage where he thanks his advisor.", false),
+            ("Do not write to the author until he or she replies.", false),
+            ("Do not call the author until he or she replies.", false),
+            ("Never write to him about her paper.", false),
+            ("Avoid writing to him about her paper.", false),
+            ("Do not use the sentence “he thanks his advisor”.", false),
+            ("Avoid repeating what he or she said.", false),
+            ("Use names. The example mentions he and she.", false),
+            ("Avoid repetition, e.g., when he thanks his advisor.", false),
+            ("Never use citations. The words he and she appear.", false),
+            ("Avoid he. She is an example.", false),
+            ("Avoid he or HE, i.e. one pronoun.", false),
+            ("Gendered pronouns are allowed.", false),
             (
                 "Avoid repetition! Gendered pronouns appear in the source.",
                 false,
@@ -228,6 +284,29 @@ mod tests {
             ("Use a citation; never write he, his, she or her.", true),
             ("Don't use ‘him’ or ‘hers’ in the example.", true),
             ("DON’T refer to the example with HIS or HER.", true),
+            ("Never call the author 'he' or 'she'.", true),
+            ("No gendered pronouns.", true),
+            ("No gendered third-person pronouns in the abstract.", true),
+            ("Gendered pronouns are not allowed.", true),
+            ("Gendered pronouns are forbidden.", true),
+            ("Use surnames, not he or she.", true),
+            ("Use surnames rather than he or she.", true),
+            ("You must not use he or she.", true),
+            ("Avoid pronouns, e.g. he or she.", true),
+            ("Do not use pronouns (i.e., ‘he’ or ‘she’).", true),
+            ("Avoid e.g. he or she.", true),
+            ("Do not use, e.g., he or she.", true),
+            ("Avoid gender-specific terms, e.g., he or she.", true),
+            ("Do not use these labels, i.e. he/him or she/her.", true),
+            ("Avoid using pronouns such as he or she.", true),
+            ("Avoid writing he or she.", true),
+            ("Avoid referring to people as he or she.", true),
+            ("Avoid calling the author he or she.", true),
+            ("Avoid referring to a person with a gendered pronoun.", true),
+            ("Do not use, e.g., gendered pronouns.", true),
+            ("Do not use HE/HIM or she/her.", true),
+            ("Do not refer to anyone as he or she.", true),
+            ("Avoid the forms he, HE, she.", true),
         ] {
             workflow["short_note"]["reader_acceptance"]["checklist"] =
                 Value::Array(vec![string(instruction)]);

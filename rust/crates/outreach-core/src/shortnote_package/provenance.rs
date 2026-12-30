@@ -34,7 +34,7 @@ fn normalized(text: &str) -> String {
     // Remove only braces belonging to font commands. Track groups in one
     // pass so nesting does not require repeated replacements or recursion.
     static GROUP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\\(?:emph|textit|textbf|texttt|textsf|textrm)\s*\{|\\.|[{}]").unwrap()
+        Regex::new(r"\\(?:emph|textit|textbf|texttt|textsf|textrm|textsc)\s*\{|\\.|[{}]").unwrap()
     });
     let mut fonts = Vec::new();
     let mut plain = String::new();
@@ -250,7 +250,7 @@ fn closes_verification(text: &str, variants: [&str; 2]) -> Result<bool> {
         r"\\(?:((?:sub){0,2}section)|appendix|bibliography(?:style)?|printbibliography)\b",
         r"|\\begin\s*\{thebibliography\}",
     ))?;
-    // Only non-prose layout and environment closures may trail the sentence.
+    // Only labels, non-prose layout and environment closures may trail the sentence.
     // Anchor the complete suffix so intervening text cannot be skipped.
     static LAYOUT: LazyLock<Regex> = LazyLock::new(|| {
         let length = concat!(
@@ -261,7 +261,7 @@ fn closes_verification(text: &str, variants: [&str; 2]) -> Result<bool> {
             concat!(
                 r"(?:\\(?:(?:smallskip|medskip|bigskip|vfill|par|newpage|clearpage|cleardoublepage)\b",
                 r"|(?:no)?break\b|(?:no)?pagebreak\b(?:\s*\[[0-4]\])?",
-                r"|(?:vspace\*?|addvspace)\s*\{{[^{{}}]*\}}",
+                r"|(?:vspace\*?|addvspace|label)\s*\{{[^{{}}]*\}}",
                 r"|vskip\s*{0}(?:\s*plus\s*{0})?(?:\s*minus\s*{0})?",
                 r"|end\s*\{{[a-zA-Z0-9@*:-]+\}})\s*)+\z"
             ),
@@ -427,7 +427,9 @@ mod tests {
             r"one two \{three\} \cite{x}"
         );
         assert!(check(&format!(r"{HEADING}\emph{{{WRITTEN}"), &[]).is_err());
-        for font in ["emph", "textit", "textbf", "texttt", "textsf", "textrm"] {
+        for font in [
+            "emph", "textit", "textbf", "texttt", "textsf", "textrm", "textsc",
+        ] {
             let styled = WRITTEN
                 .replace('\'', "’")
                 .replace("argument", &format!(r"\{font}{{argument}}"));
@@ -442,6 +444,8 @@ mod tests {
             assert!(error.to_string().starts_with(METADATA), "{error}");
         }
         for tail in [
+            r"\label{sec:verification}",
+            r" \label {scope-final}\par\end{remark}\section{Next} More.",
             r"\smallskip \medskip \bigskip",
             r"\vspace{1em}\vspace*{2pt} \vfill",
             r"\addvspace{1ex}\vskip 3pt\vskip\medskipamount",
@@ -454,6 +458,14 @@ mod tests {
             check(&format!("{HEADING}{WRITTEN}{tail}"), &[])?;
             let error =
                 check(&format!(r"{HEADING}{WRITTEN}\par Later prose.{tail}"), &[]).unwrap_err();
+            assert!(error.to_string().starts_with(MISPLACED), "{error}");
+        }
+        for invalid in [
+            r"\label{scope} Later prose.",
+            r"\label{missing-end",
+            r"\labelled{scope}",
+        ] {
+            let error = check(&format!("{HEADING}{WRITTEN}{invalid}"), &[]).unwrap_err();
             assert!(error.to_string().starts_with(MISPLACED), "{error}");
         }
         check(

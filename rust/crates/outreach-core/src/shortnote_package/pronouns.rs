@@ -33,19 +33,35 @@ fn is_pronoun(hit: regex::Match<'_>, sentence: &str, uppercase: bool, cited: boo
             && !(word == "HE" && after.trim_start().starts_with(|c: char| c.is_ascii_digit()));
     }
     if matches!(word, "He" | "She" | "Her" | "His" | "Hers") {
-        // In running text prefer a name. At the start, require a separate
-        // lowercase word, excluding name pairs such as "He and Li".
-        // Possessives, dashes, bracketed citations and commas fail this test.
-        if !before.trim().is_empty() || cited || !after.starts_with(char::is_whitespace) {
+        // A capitalized word in running prose is usually a name. Opening
+        // brackets belong to the sentence, even with whitespace inside them.
+        let initial = before
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{'));
+        if !initial || cited {
             return false;
         }
-        let mut words = after.split_whitespace();
-        let next = words.next().unwrap_or_default();
-        return next.starts_with(char::is_lowercase)
-            && !(next == "and"
-                && words
-                    .next()
-                    .is_some_and(|s| s.starts_with(char::is_uppercase)));
+        // Keep explicit author identifications and ambiguous name pairs
+        // such as "He and Littlewood" out of automatic repair.
+        static NAME_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?x)^(?:
+                    ['’]s\b | \s*-- | \s*\[[^\]]+\]
+                  | \s+and\s+\p{Lu}
+                  | \s+\p{Lu}\S*\s+is\s+(?:an?|the)\s+(?:cited\s+)?author(?:\s|[.!?,]|$)
+                )",
+            )
+            .unwrap()
+        });
+        if NAME_SUFFIX.is_match(after) {
+            return false;
+        }
+        if matches!(word, "His" | "Her" | "Hers") {
+            return true;
+        }
+        let after = after.strip_prefix(',').unwrap_or(after);
+        return after.starts_with(char::is_whitespace)
+            && after.trim_start().starts_with(char::is_lowercase);
     }
     if word == "her" {
         let mut previous = before.split_whitespace().rev();
@@ -238,12 +254,36 @@ fn scan(name: &str, source: &str, field: Option<(&str, usize)>, found: &mut Vec<
     found.extend(hits.into_iter().map(|(_, text)| text));
 }
 
-fn quote_boundary(quoted: &str) -> char {
-    if quoted.trim_end().ends_with(['.', '!', '?']) {
+fn sentence_boundary(text: &str) -> char {
+    if text.trim_end().ends_with(['.', '!', '?']) {
         '\n'
     } else {
         ' '
     }
+}
+
+fn math_spacing(token: &str) -> bool {
+    matches!(
+        token,
+        "\n" | "~"
+            | r"\ "
+            | r"\,"
+            | r"\:"
+            | r"\;"
+            | r"\!"
+            | r"\>"
+            | r"\quad"
+            | r"\qquad"
+            | r"\enspace"
+            | r"\enskip"
+            | r"\space"
+            | r"\thinspace"
+            | r"\medspace"
+            | r"\thickspace"
+            | r"\negthinspace"
+            | r"\negmedspace"
+            | r"\negthickspace"
+    )
 }
 
 // Emphasis normally contains the author's own prose. Require an explicit
@@ -275,10 +315,16 @@ fn project<'a>(
     };
     let mut hidden = None;
     let mut nested = 0;
+    // Only math carries terminal punctuation out of a hidden environment.
+    // Track the last significant token without copying the formula.
+    let mut math_boundary = None;
     let mut references = false;
     while let Some(token) = TOKEN.find(rest) {
+        let plain = &rest[..token.start()];
         if hidden.is_none() && !references {
-            out.text.push_str(&rest[..token.start()]);
+            out.text.push_str(plain);
+        } else if math_boundary.is_some() && !plain.trim_end().is_empty() {
+            math_boundary = Some(sentence_boundary(plain));
         }
         let before = &rest[token.start()..];
         let t = token.as_str();
@@ -305,8 +351,17 @@ fn project<'a>(
             {
                 if nested == 0 {
                     hidden = None;
+                    if let Some(boundary) = math_boundary.take() {
+                        out.text.push(boundary);
+                    }
                 } else {
                     nested -= 1;
+                }
+            } else if math_boundary.is_some() && !math_spacing(t) {
+                if command == r"\hspace" {
+                    rest = skip_group(rest, tex);
+                } else {
+                    math_boundary = Some(' ');
                 }
             }
         } else if t.ends_with('}')
@@ -330,11 +385,15 @@ fn project<'a>(
                     hidden = Some(format!("{{{env}}}"));
                     out.text.push('\n');
                 }
-                "math" | "displaymath" | "equation" | "align" | "alignat" | "gather"
-                | "multline" | "flalign" | "eqnarray" | "xalignat" | "xxalignat" | "aligned"
-                | "alignedat" | "gathered" | "split" | "thebibliography" | "bibliography" => {
+                "thebibliography" | "bibliography" => {
                     hidden = Some(format!("{{{env}}}"));
                     out.text.push(' ');
+                }
+                "math" | "displaymath" | "equation" | "align" | "alignat" | "gather"
+                | "multline" | "flalign" | "eqnarray" | "xalignat" | "xxalignat" | "aligned"
+                | "alignedat" | "gathered" | "split" => {
+                    hidden = Some(format!("{{{env}}}"));
+                    math_boundary = Some(' ');
                 }
                 _ => out.text.push('\n'),
             }
@@ -360,7 +419,7 @@ fn project<'a>(
                         }
                         .to_owned(),
                     );
-                    out.text.push(' ');
+                    math_boundary = Some(' ');
                 }
                 r"\verb" | r"\lstinline" | r"\mintinline" => {
                     if command != r"\verb" {
@@ -384,7 +443,7 @@ fn project<'a>(
                     let close = if t == "“" { "”" } else { "''" };
                     if let Some((quoted, tail)) = rest.split_once(close) {
                         rest = tail;
-                        out.text.push(quote_boundary(quoted));
+                        out.text.push(sentence_boundary(quoted));
                     } else {
                         out.text.push_str(t);
                     }
@@ -393,7 +452,7 @@ fn project<'a>(
                     rest = options(rest, tex, |_, _| {});
                     if let Some((quoted, tail)) = argument(rest, '{', '}', tex) {
                         rest = tail;
-                        out.text.push(quote_boundary(quoted));
+                        out.text.push(sentence_boundary(quoted));
                     }
                 }
                 r"\foreignlanguage" => {
@@ -512,6 +571,10 @@ mod tests {
         for text in [
             r"Following Li and He~\cite{x}, we bound the sum.",
             r"He and Li~\cite{x} proved the bound.",
+            "Li and He proved the bound.",
+            "Yang-Hui He proved the bound.",
+            "He and Littlewood proved the bound.",
+            "She and Wang proved the bound.",
             "This answers a question of Alpha-Beta He.",
             r"We use He's variational iteration method.",
             r"He's variational iteration method converges.",
@@ -526,7 +589,16 @@ mod tests {
             "The work of His and Hers applies.",
             r"He~\cite{x} proved this.",
             r"She\cite{x} proved this.",
+            "He [3] proved the claim.",
+            r"His~\cite{x} proved this.",
+            r"Her\cite{x} proved this.",
+            "Hers [3] proved the claim.",
             "Her [2] proved the claim.",
+            "His's method converges.",
+            "Her’s method converges.",
+            "Hers--Li conjecture",
+            r"His and Li~\cite{x} proved the bound.",
+            "He, Li and Zhang proved the bound.",
             "He, Li and Example settled this.",
             "His Example is the cited author.",
             "The HER algorithm terminates.",
@@ -536,6 +608,45 @@ mod tests {
         ] {
             assert!(findings(text).is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn sentence_initial_asides_possessives_and_brackets_are_prose() {
+        for sentence in [
+            "He, however, proves it.",
+            "She, in turn, verifies it.",
+            "His Theorem 3 applies.",
+            "His Theorem is the author's main result.",
+            "His 1975 paper proves it.",
+            "Her Conjecture 2 follows.",
+            "Hers alone suffices.",
+            "(He also proves it.)",
+            "[She verified it.]",
+            "( His Theorem 3 applies.)",
+        ] {
+            assert_eq!(
+                findings(&format!("An observation.\n{sentence}")),
+                [format!("sample.tex:2: {sentence}")],
+            );
+        }
+        assert_eq!(
+            findings(r"He, in \cite{x}, proves it."),
+            ["sample.tex:1: He, in, proves it."]
+        );
+    }
+
+    #[test]
+    fn capitalized_metadata_title_starts_with_a_possessive() -> Result<()> {
+        let mut found = Vec::new();
+        metadata(
+            "metadata.json",
+            r#"{
+              "title": "His Bound for Sums"
+            }"#,
+            &mut found,
+        )?;
+        assert_eq!(found, ["metadata.json:2: title: His Bound for Sums"]);
+        Ok(())
     }
 
     #[test]
@@ -578,6 +689,64 @@ mod tests {
                 findings(&format!("{prefix}\nHe proved the bound.")),
                 ["sample.tex:2: He proved the bound."],
                 "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_math_punctuation_starts_a_new_sentence_on_the_correct_line() {
+        for formula in [
+            r"\[ S(n)=2^n. \]",
+            r"\begin{equation} S(n)=2^n. \end{equation}",
+            r"\[
+                S(n)=2^n.
+            \]",
+            r"\[ S(n)=2^n.\, \; \quad \]",
+            r"\[ S(n)=2^n.\hspace{.8em} \thinspace \]",
+            r"\begin{equation*} S(n)=2^n!\qquad \end{equation*}",
+            r"\[ S(n)=2^n? \: % \] ignored
+            \]",
+            r"$$ S(n)=2^n. $$",
+            r"\( S(n)=2^n. \)",
+            r"$S(n)=2^n$.",
+        ] {
+            let line = 1 + formula.matches('\n').count();
+            assert_eq!(
+                findings(&format!(r"We obtain {formula} He then shows the bound.")),
+                [format!("sample.tex:{line}: He then shows the bound.")],
+                "{formula}"
+            );
+        }
+        assert_eq!(
+            findings(
+                r"We obtain \begin{align*}
+S(n) &= 2^n. \quad
+\end{align*}
+His argument then uses induction."
+            ),
+            ["sample.tex:4: His argument then uses induction."]
+        );
+    }
+
+    #[test]
+    fn unfinished_math_sentences_keep_their_surrounding_prose() {
+        for formula in [
+            r"\[ S(n)=2^n \]",
+            r"\begin{equation} x=0.5 \end{equation}",
+            r"\[ x=1.\alpha \]",
+            r"$x\!$",
+            r"\[ x=1 % no punctuation here.
+            \]",
+        ] {
+            assert!(
+                findings(&format!("Using {formula} He obtained the bound.")).is_empty(),
+                "{formula}"
+            );
+            let line = 1 + formula.matches('\n').count();
+            assert_eq!(
+                findings(&format!("We obtain {formula} by his method.")),
+                [format!("sample.tex:{line}: We obtain by his method.")],
+                "{formula}"
             );
         }
     }

@@ -1396,6 +1396,35 @@ two versions, a task artifact ending in `.lean` or nonempty
 Otherwise either version passes and the reviewer checks the claim. A citation,
 link or mention of Lean in prose cannot choose the wording.
 
+The pronoun check reads each item in
+`short_note.uplift_round.required_repairs` and
+`short_note.reader_acceptance.checklist` separately. It recognizes the
+following instructions regardless of capitalization.
+
+- “No gendered pronouns”, “Gendered pronouns are not allowed” and
+  “Gendered pronouns are forbidden”. The modifier “third-person” is optional.
+- “Avoid gendered pronouns”, “Avoid he or she” and “Avoid writing he or she”.
+- “Never”, “do not”, “don't” or “must not” followed by “use”, “write”,
+  “call” or “refer”. Examples include “You must not use he or she” and
+  “Never refer to an author with a gendered pronoun”.
+- “Use surnames, not he or she” and “Use surnames rather than he or she”.
+
+An explicit list must name at least two distinct forms from `he`, `him`,
+`his`, `she`, `her` and `hers`. The check keeps examples after `e.g.` and
+`i.e.` in the same sentence. “Do not contact the author until he or she
+replies” and “Do not reproduce the passage where he thanks his advisor”
+leave the check off.
+
+The scanner flags sentence openings such as “His Theorem 3” and “He,
+however, …” even after a formula ending in `.`, `!` or `?`. It treats “He
+and Littlewood” like “She and Wang” because either can name two authors.
+A reviewer must catch a pronoun in that position.
+
+The scanner skips pronouns in `tabular` cells and in small caps such as
+`\textsc{his}`. A stray opening TeX double quote (``` `` ```) can hide
+prose through the next closing `''`. Provenance matching reads small caps
+and accepts a trailing `\label{...}` after the closing sentence.
+
 When either check applies, the coordinator checks selected TeX and metadata
 before uploading any new files, then checks the verified Release bytes. A
 resumed collection reuses existing immutable files by checksum. If an earlier

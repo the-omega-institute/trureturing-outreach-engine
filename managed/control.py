@@ -309,14 +309,15 @@ class Releases:
 
     def cma_checkpoint(self, receipt):
         from .note_chain import call_native
-        from .send_journal import RECEIPT_IO_SECONDS
+        from .send_journal import journal_receipt_io_seconds
+        io_seconds=journal_receipt_io_seconds(len(canonical(receipt).encode()))
         request={'schema':'outreach.send-journal-io.v1', 'operation':'cma-checkpoint',
                  'repository':self.repo, 'release_id':self._journal_release_id, 'receipt':receipt}
         def upload():
             # The child owns three gh calls. Give it the remaining allowance
             # on each attempt, including the explicit capacity retry.
             bounded=health_io() is not None
-            timeout=artifact_io_timeout(RECEIPT_IO_SECONDS)
+            timeout=artifact_io_timeout(io_seconds)
             payload={**request,'health_seconds':timeout} if bounded else request
             result=call_native(payload,program='outreach-creation-recovery',timeout=timeout,
                                kill_group=bounded)

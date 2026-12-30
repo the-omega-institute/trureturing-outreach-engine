@@ -97,7 +97,7 @@ pub fn verify(pointer: &Value, index: usize, raw: &str) -> Result<Value> {
 /// Keep this separate from the receipt so its digest and replay stay unchanged.
 pub fn large_diagnostic(receipt: &Value) -> Result<Option<String>> {
     let bytes = canonical(receipt)?.len();
-    if bytes <= MAX_BYTES / 2 {
+    if bytes <= MAX_BYTES * 3 / 4 {
         return Ok(None);
     }
     let mut sizes = std::collections::BTreeMap::<&str, usize>::new();

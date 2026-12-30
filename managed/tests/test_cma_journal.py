@@ -28,6 +28,31 @@ class Death(BaseException):
 
 
 class JournalAssetTests(unittest.TestCase):
+    def test_journal_receipt_io_window_scales_by_started_mib(self):
+        from managed.send_journal import journal_receipt_io_seconds
+        mib = 1024 * 1024
+        for size, seconds in ((0, 5), (mib, 6), (mib + 1, 7), (8 * mib, 13)):
+            with self.subTest(size=size):
+                self.assertEqual(journal_receipt_io_seconds(size), seconds)
+
+    def test_journal_checkpoint_uses_canonical_byte_size(self):
+        remote = ControlReleases('example/synthetic')
+        remote._journal_release_id = 7
+        receipt = {'payload':'é' * (1024 * 1024 // 2)}
+        self.assertGreater(len(canonical(receipt).encode()), 1024 * 1024)
+        with patch('managed.note_chain.call_native', return_value={}) as upload:
+            remote.cma_checkpoint(receipt)
+        self.assertEqual(upload.call_args.kwargs['timeout'], 7)
+
+    def test_send_receipt_io_window_stays_five_seconds(self):
+        remote = ControlReleases('example/synthetic')
+        remote._journal_release_id = 7
+        for timeout in (None, 13):
+            with self.subTest(timeout=timeout), \
+                    patch('managed.note_chain.call_native', return_value={}) as upload:
+                remote.send_checkpoint({}, timeout=timeout)
+                self.assertEqual(upload.call_args.kwargs['timeout'], 5)
+
     def test_exact_bound_release_size_readback_download_and_restore(self):
         pointer = {'schema_version':1, 'generation':1, 'snapshot':{'sha256':'0'*64}}
         delta = {'rows':[{'table':'pipeline_state','old':None,'new':['boundary','']}]}
@@ -215,7 +240,8 @@ class JournalTests(unittest.TestCase):
         return 'x' * (size - len(canonical(receipt).encode()))
 
     def test_exact_bound_and_old_bound_prepare_commit_verify_and_restore(self):
-        for size in (4 * 1024 * 1024, 8 * 1024 * 1024):
+        for size in (4 * 1024 * 1024, 6 * 1024 * 1024, 6 * 1024 * 1024 + 1,
+                     8 * 1024 * 1024):
             with self.subTest(size=size):
                 self.remote = Remote()
                 self.open()
@@ -236,7 +262,7 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual(asset['name'], 'cma-journal-' + hashlib.sha256(raw).hexdigest() + '.json')
                 self.assertEqual(self.remote.assets[asset['name']], raw)
                 warnings = [line for line in lines if line.startswith('journal-receipt-large ')]
-                self.assertEqual(warnings, [] if size == 4 * 1024 * 1024 else [
+                self.assertEqual(warnings, [] if size <= 6 * 1024 * 1024 else [
                     f'journal-receipt-large bytes={size} bound=8388608 largest_table=pipeline_state'])
                 # open() downloads the unchanged base snapshot and replays the receipt.
                 restored = self.open().db
@@ -264,11 +290,11 @@ class JournalTests(unittest.TestCase):
             payload.encode())
 
     def test_diagnostic_relay_rejects_content_and_does_not_change_receipt(self):
-        line = 'journal-receipt-large bytes=4194305 bound=8388608 largest_table=pipeline_state'
+        line = 'journal-receipt-large bytes=6291457 bound=8388608 largest_table=pipeline_state'
         with patch.object(run_log, 'journal_diagnostic') as emit:
             for rejected in ('synthetic row content', line + ' payload=synthetic',
                              line.replace('pipeline_state', 'synthetic-content'),
-                             line.replace('4194305', 'synthetic')):
+                             line.replace('6291457', 'synthetic')):
                 cma_journal.prepared_diagnostic(rejected)
             emit.assert_not_called()
             cma_journal.prepared_diagnostic(line)

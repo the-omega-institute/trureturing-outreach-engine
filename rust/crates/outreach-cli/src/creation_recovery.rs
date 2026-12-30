@@ -146,7 +146,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             request["operation"].as_str(),
             Some("prepare" | "prepare-generic")
         ) && response.is_object()
-            && let Some(line) = outreach_core::cma_journal::large_diagnostic(&response)?
+            && let Ok(Some(line)) = outreach_core::cma_journal::large_diagnostic(&response)
         {
             eprintln!("{line}");
         }
@@ -181,7 +181,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .as_f64()
                     .filter(|s| s.is_finite() && *s > 0.)
                     .ok_or("Invalid pool health allowance")?;
-                let cap = outreach_core::send_journal::RECEIPT_IO_SECONDS as f64;
+                let cap = outreach_core::send_journal::journal_receipt_io_seconds(
+                    outreach_canon::canonical(&request["receipt"])?.len(),
+                ) as f64;
                 Some(
                     started
                         + Duration::from_secs_f64(seconds.min(cap))

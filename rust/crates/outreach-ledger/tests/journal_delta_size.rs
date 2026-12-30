@@ -64,7 +64,12 @@ fn commit_and_replay(mut input: Value, expected: &str, initial: Option<&str>) {
 fn exact_receipt_bounds_prepare_name_commit_verify_and_restore_for_both_schemas() {
     assert_eq!(MAX_BYTES, 8 * 1024 * 1024);
     for legacy in [false, true] {
-        for size in [MAX_BYTES / 2, MAX_BYTES] {
+        for size in [
+            MAX_BYTES / 2,
+            MAX_BYTES * 3 / 4,
+            MAX_BYTES * 3 / 4 + 1,
+            MAX_BYTES,
+        ] {
             let mut input = input();
             if legacy {
                 input["delta"] =
@@ -83,7 +88,7 @@ fn exact_receipt_bounds_prepare_name_commit_verify_and_restore_for_both_schemas(
             assert_eq!(canonical(&receipt).unwrap().len(), size);
             assert_eq!(
                 large_diagnostic(&receipt).unwrap(),
-                (size > MAX_BYTES / 2).then(|| format!(
+                (size > MAX_BYTES * 3 / 4).then(|| format!(
                     "journal-receipt-large bytes={size} bound={MAX_BYTES} largest_table=pipeline_state"
                 ))
             );
@@ -125,16 +130,16 @@ fn exact_receipt_bounds_prepare_name_commit_verify_and_restore_for_both_schemas(
 }
 
 #[test]
-fn warning_starts_one_byte_above_half_and_aggregates_only_validated_table_names() {
+fn warning_starts_one_byte_above_three_quarters_and_aggregates_only_validated_table_names() {
     let mut input = input();
     let overhead = canonical(&request(&input).unwrap()).unwrap().len();
-    input["delta"]["rows"][0]["new"][1] = "x".repeat(MAX_BYTES / 2 + 1 - overhead).into();
+    input["delta"]["rows"][0]["new"][1] = "x".repeat(MAX_BYTES * 3 / 4 + 1 - overhead).into();
     let mut receipt = request(&input).unwrap();
     assert_eq!(
         large_diagnostic(&receipt).unwrap(),
         Some(format!(
             "journal-receipt-large bytes={} bound={MAX_BYTES} largest_table=pipeline_state",
-            MAX_BYTES / 2 + 1
+            MAX_BYTES * 3 / 4 + 1
         ))
     );
     receipt["rows"][0]["table"] = "untrusted-content".into();
@@ -150,7 +155,7 @@ fn warning_starts_one_byte_above_half_and_aggregates_only_validated_table_names(
             {"table":"control_events","old":null,"new":["event",""]}]"#,
     )
     .unwrap();
-    for (index, size) in [(0, 1_100_000), (1, 1_100_000), (2, 2_100_000)] {
+    for (index, size) in [(0, 1_600_000), (1, 1_600_000), (2, 3_100_000)] {
         input["delta"]["rows"][index]["new"][1] = "x".repeat(size).into();
     }
     let receipt = request(&input).unwrap();

@@ -414,7 +414,7 @@ reasons include `missing-base`, `journal-unavailable`, `schema-change` (includin
 initial Queue table creation), `migration` (including `task_migrations` writes),
 `untracked-table:<name>`, `untracked-write` (including rolled-back changes),
 `unserializable <table>` (a captured value such as a BLOB or infinity),
-`external-write` (another connection committed), `oversized` (over 4 MiB),
+`external-write` (another connection committed), `oversized` (over 8 MiB),
 `chain-full` (192 entries) and `publication-failure` with the failed stage.
 If the fallback save fails too, the effect stays blocked. The next delta
 starts a fresh chain after a successful snapshot.
@@ -424,6 +424,18 @@ the writer logs `journal-untracked-table <name> incompatible-columns` once
 per journal. Writes to that table trigger `untracked-table:<name> write`.
 Other tables can still use the journal. A write during a full save stops
 the checkpoint before it can clear pending changes or authorize an effect.
+
+A prepared receipt over 6 MiB (strictly greater than three quarters of the
+8 MiB bound) logs
+`journal-receipt-large bytes=<n> bound=<n> largest_table=<name>`.
+The line reports the canonical receipt byte count, bound and largest table by
+total encoded changes; it contains no row keys or payloads. This warning does
+not change the receipt or prevent publication.
+
+Journal receipt I/O shares one window across the privacy check, upload and
+independent read-back: 5 seconds plus 1 second per started MiB of canonical
+receipt bytes, up to 13 seconds at 8 MiB. A pool-health deadline can shorten
+this window. Send receipts retain their fixed 5-second window.
 
 On restart the writer downloads the chain in one batch and checks each
 receipt hash. Missing or corrupt files get two retries after 2 and 5 seconds.

@@ -670,7 +670,7 @@ class HealthDeadlineTests(unittest.TestCase):
                    for i in range(2)]
         self.seed('sandbox_pool_cleanup', entries)
         self.ledger.save(force=True)
-        self.ledger.tasks.db.execute("INSERT INTO pipeline_state VALUES('big',hex(zeroblob(2097152)))")
+        self.ledger.tasks.db.execute("INSERT INTO pipeline_state VALUES('big',hex(zeroblob(4194304)))")
         pool = self.pool(12)
         release = control.Releases('synthetic/example')
         calls = []
@@ -697,7 +697,7 @@ class HealthDeadlineTests(unittest.TestCase):
         self.ledger = self.open()
         self.assertEqual(self.pool(20).failed, entries)
         self.assertEqual(self.ledger.tasks.db.execute(
-            "SELECT length(payload) FROM pipeline_state WHERE key='big'").fetchone()[0], 4194304)
+            "SELECT length(payload) FROM pipeline_state WHERE key='big'").fetchone()[0], 8388608)
 
     def test_expired_native_receipt_allowance_starts_no_gh_process(self):
         from managed.note_chain import call_native

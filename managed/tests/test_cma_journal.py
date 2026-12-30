@@ -28,6 +28,66 @@ class Death(BaseException):
 
 
 class JournalAssetTests(unittest.TestCase):
+    def test_exact_bound_release_size_readback_download_and_restore(self):
+        pointer = {'schema_version':1, 'generation':1, 'snapshot':{'sha256':'0'*64}}
+        delta = {'rows':[{'table':'pipeline_state','old':None,'new':['boundary','']}]}
+        receipt = cma_journal.native('prepare-generic', pointer, start=[0,1,1], end=[2,1,1], delta=delta)
+        payload = 'x' * (8 * 1024 * 1024 - len(canonical(receipt).encode()))
+        delta['rows'][0]['new'][1] = payload
+        receipt = cma_journal.native('prepare-generic', pointer, start=[0,1,1], end=[2,1,1], delta=delta)
+        raw = canonical(receipt).encode()
+        self.assertEqual(len(raw), 8388608)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'receipt').write_bytes(raw)
+            gh = root/'gh'
+            gh.write_text(f'#!{sys.executable}\n' + """
+import hashlib,json,sys
+from pathlib import Path
+root=Path(__file__).parent
+raw=(root/'receipt').read_bytes()
+name='cma-journal-'+hashlib.sha256(raw).hexdigest()+'.json'
+args=sys.argv[1:]
+with (root/'calls').open('a') as log:
+    print(args[0],file=log)
+if args[:2]==['api','--method']:
+    assert args[2]=='POST'
+    assert Path(args[args.index('--input')+1]).read_bytes()==raw
+    print(json.dumps(dict(id=1,name=name,state='uploaded',size=len(raw),digest='sha256:'+hashlib.sha256(raw).hexdigest())))
+elif args[0]=='api' and args[1].endswith('/releases/assets/1'):
+    sys.stdout.buffer.write(raw)
+elif args[0]=='api':
+    assert args[-2:]==['--jq','.private']
+    print('true')
+else:
+    assert args[:2]==['release','download']
+    assert args[args.index('--pattern')+1]==name
+    (Path(args[args.index('--dir')+1])/name).write_bytes(raw)
+""")
+            gh.chmod(0o700)
+            remote = ControlReleases('example/synthetic')
+            remote._journal_release_id = 7
+            # The entire real adapter runs against this synthetic executable,
+            # with no network tool or credential environment available.
+            with patch.dict(os.environ, {'PATH':str(root)}, clear=True):
+                observed = remote.cma_checkpoint(receipt)
+                self.assertEqual(observed['readback'].encode(), raw)
+                pointer = cma_journal.native('commit', pointer, receipt=receipt, **observed)
+                remote.download_chain(pointer, root)
+            self.assertEqual((root/observed['asset']['name']).read_bytes(), raw)
+            self.assertEqual((root/'calls').read_text().splitlines(), ['api','api','api','release'])
+            with sqlite3.connect(root/'state.sqlite3') as db:
+                db.executescript('CREATE TABLE pipeline_state(key PRIMARY KEY,payload);'
+                                 'CREATE TABLE input_asset_receipts(identity PRIMARY KEY,generation);')
+            self.assertTrue(cma_journal.native('restore', pointer, str(root)))
+            with sqlite3.connect(root/'state.sqlite3') as db:
+                self.assertEqual(db.execute('SELECT payload FROM pipeline_state').fetchone()[0].encode(),
+                                 payload.encode())
+            # Local restore must reject excess bytes before replay, too.
+            (root/observed['asset']['name']).write_bytes(raw + b' ')
+            with self.assertRaises(subprocess.CalledProcessError):
+                cma_journal.native('restore', pointer, str(root))
+
     def test_capacity_preserves_young_uncommitted_upload(self):
         remote = RetentionReleases()
         young, old = ['cma-journal-'+c*64+'.json' for c in 'ab']
@@ -145,6 +205,74 @@ class JournalTests(unittest.TestCase):
 
     def advance(self):
         advance(self.ledger, self.cma, self.cfg, self.ledger.folder, revision='b'*40)
+
+    def sized_payload(self, size):
+        # Measure the real native receipt envelope without mutating the ledger.
+        pointer = self.ledger._cma_journal.pointer
+        receipt = cma_journal.native('prepare-generic', pointer, start=[0,1,1], end=[2,1,1],
+                                     delta={'rows':[{'table':'pipeline_state', 'old':None,
+                                                     'new':['boundary', '']} ]})
+        return 'x' * (size - len(canonical(receipt).encode()))
+
+    def test_exact_bound_and_old_bound_prepare_commit_verify_and_restore(self):
+        for size in (4 * 1024 * 1024, 8 * 1024 * 1024):
+            with self.subTest(size=size):
+                self.remote = Remote()
+                self.open()
+                self.seed()
+                lines = []
+                token = run_log.OUTPUT.set(lines.append)
+                try:
+                    payload = self.sized_payload(size)
+                    self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)',
+                                                 ('boundary', payload))
+                    self.assertTrue(self.ledger.save(force=True))
+                finally:
+                    run_log.OUTPUT.reset(token)
+                receipt, = self.remote.records
+                raw = canonical(receipt).encode()
+                self.assertEqual(len(raw), size)
+                asset, = self.remote.body['cma_journal']
+                self.assertEqual(asset['name'], 'cma-journal-' + hashlib.sha256(raw).hexdigest() + '.json')
+                self.assertEqual(self.remote.assets[asset['name']], raw)
+                warnings = [line for line in lines if line.startswith('journal-receipt-large ')]
+                self.assertEqual(warnings, [] if size == 4 * 1024 * 1024 else [
+                    f'journal-receipt-large bytes={size} bound=8388608 largest_table=pipeline_state'])
+                # open() downloads the unchanged base snapshot and replays the receipt.
+                restored = self.open().db
+                self.assertEqual(restored.execute(
+                    "SELECT payload FROM pipeline_state WHERE key='boundary'").fetchone()[0].encode(),
+                    payload.encode())
+                cma_journal.restore(self.ledger, self.remote.body)
+                self.assertEqual(restored.execute(
+                    "SELECT payload FROM pipeline_state WHERE key='boundary'").fetchone()[0].encode(),
+                    payload.encode())
+                self.assertEqual(self.remote.full, 1)
+
+    def test_one_byte_over_bound_uses_existing_full_snapshot_fallback(self):
+        self.seed()
+        payload = self.sized_payload(8 * 1024 * 1024 + 1)
+        self.ledger.tasks.db.execute('INSERT INTO pipeline_state VALUES(?,?)', ('boundary', payload))
+        self.assertEqual(self.ledger._cma_journal.prepare(self.ledger, self.ledger.version(), None),
+                         'oversized bytes=8388609')
+        self.assertTrue(self.ledger.save(force=True))
+        self.assertEqual(self.remote.full, 2)
+        self.assertFalse(self.remote.records)
+        self.assertEqual(self.remote.body['schema_version'], 1)
+        self.assertEqual(self.open().db.execute(
+            "SELECT payload FROM pipeline_state WHERE key='boundary'").fetchone()[0].encode(),
+            payload.encode())
+
+    def test_diagnostic_relay_rejects_content_and_does_not_change_receipt(self):
+        line = 'journal-receipt-large bytes=4194305 bound=8388608 largest_table=pipeline_state'
+        with patch.object(run_log, 'journal_diagnostic') as emit:
+            for rejected in ('synthetic row content', line + ' payload=synthetic',
+                             line.replace('pipeline_state', 'synthetic-content'),
+                             line.replace('4194305', 'synthetic')):
+                cma_journal.prepared_diagnostic(rejected)
+            emit.assert_not_called()
+            cma_journal.prepared_diagnostic(line)
+            emit.assert_called_once_with(line)
 
     def batch_fixture(self, count, permanent=False):
         self.seed()
@@ -476,7 +604,7 @@ sys.exit(int(first))
         self.seed()
         db = self.ledger.tasks.db
         for sql in ("CREATE TABLE extra(value)", "INSERT INTO extra VALUES(1)",
-                    "INSERT INTO pipeline_state VALUES('big',hex(zeroblob(2097152)))"):
+                    "INSERT INTO pipeline_state VALUES('big',hex(zeroblob(4194304)))"):
             db.execute(sql)
             self.assertTrue(self.ledger.save(force=True))
             self.assertEqual(self.remote.body['schema_version'], 1)
@@ -576,7 +704,7 @@ sys.exit(int(first))
     def test_repeated_task_edits_keep_first_guard_and_last_image(self):
         self.seed()
         db = self.ledger.tasks.db
-        db.execute("UPDATE tasks SET revision=2,data=hex(zeroblob(2097152))")
+        db.execute("UPDATE tasks SET revision=2,data=hex(zeroblob(4194304))")
         db.execute("UPDATE tasks SET revision=3,data='{}'")
         self.ledger.save(force=True)
         self.assertEqual(self.remote.full, 1)

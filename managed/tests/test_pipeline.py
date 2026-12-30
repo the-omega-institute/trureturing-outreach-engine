@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from fixture_config import use_example_config
-from managed import control
+from managed import cma_journal, control
 from managed.control import Ledger, advance
 from managed.pipeline import reconcile, source_gate, source_identity, status, note_coverage, ZONE
 from managed.queue import canonical, digest
@@ -55,6 +55,19 @@ class PipelineTests(unittest.TestCase):
 
     def tick(self):
         reconcile(self.ledger,self.config,self.root,now=self.time,revision='b'*40)
+
+    def test_unchanged_pipeline_tick_has_no_journal_rows(self):
+        self.new_note()
+        with patch.object(self.ledger, 'save', return_value=False):
+            journal = cma_journal.Journal(self.ledger, None)
+            pointer = {'schema_version': 1, 'generation': 1,
+                       'snapshot': {'sha256': '0' * 64}}
+            for _ in range(2):
+                journal.mark(self.ledger, pointer)
+                before = self.ledger.version()
+                self.tick()
+                self.assertEqual(self.ledger.version(), before)
+                self.assertEqual(journal.prepare(self.ledger, self.ledger.version(), None)['rows'], [])
 
     def test_claimed_note_never_derives_a_legacy_mathesis_child_after_disabling(self):
         row = self.review_note(self.new_note())

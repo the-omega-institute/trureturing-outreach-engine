@@ -5,7 +5,7 @@ pub mod rows;
 
 pub const PREFIX: &str = "cma-journal-";
 pub const SCHEMA: &str = "outreach.cma-journal.v1";
-pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 // Allow several dozen effects plus progress saves while keeping the ordered
 // handles (~200 bytes each) well within the Release body and asset limits.
 pub const LIMIT: usize = 192;
@@ -91,6 +91,36 @@ pub fn verify(pointer: &Value, index: usize, raw: &str) -> Result<Value> {
             && receipt["parent"] == digest(&Value::Array(list[..index].to_vec()))?,
     )?;
     Ok(receipt)
+}
+
+/// Public growth warning: only byte counts and statically validated table names.
+/// Keep this separate from the receipt so its digest and replay stay unchanged.
+pub fn large_diagnostic(receipt: &Value) -> Result<Option<String>> {
+    let bytes = canonical(receipt)?.len();
+    if bytes <= MAX_BYTES / 2 {
+        return Ok(None);
+    }
+    let mut sizes = std::collections::BTreeMap::<&str, usize>::new();
+    if let Some(changes) = receipt["rows"].as_array() {
+        for change in changes {
+            *sizes.entry(rows::validate(change)?.name).or_default() += canonical(change)?.len();
+        }
+    } else {
+        for (field, table) in [
+            ("tasks", "tasks"),
+            ("events", "task_events"),
+            ("state", "pipeline_state"),
+        ] {
+            sizes.insert(table, canonical(&receipt[field])?.len());
+        }
+    }
+    let largest = sizes
+        .into_iter()
+        .max_by_key(|(_, size)| *size)
+        .map_or("none", |(table, _)| table);
+    Ok(Some(format!(
+        "journal-receipt-large bytes={bytes} bound={MAX_BYTES} largest_table={largest}"
+    )))
 }
 
 // Each captured write inserts one TEMP key. Task updates also increment

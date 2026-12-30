@@ -132,12 +132,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             outreach_ledger::cma_journal::restore(
                 &directory.join("state.sqlite3"),
                 &request["pointer"],
-                |name| Ok(std::fs::read(directory.join(name))?),
+                |name| {
+                    outreach_ledger::cma_journal::read_bounded(std::fs::File::open(
+                        directory.join(name),
+                    )?)
+                },
             )?;
             Value::Bool(true)
         } else {
             outreach_core::cma_journal::request(&request)?
         };
+        if matches!(
+            request["operation"].as_str(),
+            Some("prepare" | "prepare-generic")
+        ) && response.is_object()
+            && let Some(line) = outreach_core::cma_journal::large_diagnostic(&response)?
+        {
+            eprintln!("{line}");
+        }
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }

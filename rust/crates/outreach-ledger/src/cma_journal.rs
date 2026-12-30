@@ -2,9 +2,19 @@
 //! SQLite row text is opaque: no reserialization of commands or task events.
 use crate::{Result, writer::ensure};
 use outreach_canon::{Value, input_identity};
-use outreach_model::cma_journal::{assets, rows, verify};
+use outreach_model::cma_journal::{MAX_BYTES, assets, rows, verify};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value as SqlValue};
 use std::path::Path;
+
+/// Probe one byte beyond the receipt limit without trusting a file's size or
+/// preallocating from Release metadata. Verification still checks exact bytes.
+pub fn read_bounded(reader: impl std::io::Read) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    ensure(bytes.len() <= MAX_BYTES, "Invalid CMA journal binding")?;
+    Ok(bytes)
+}
 
 fn text(v: &Value) -> Result<&str> {
     v.as_str().ok_or_else(|| "Invalid journal text".into())

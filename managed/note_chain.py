@@ -44,7 +44,7 @@ def result_hash(row):
 
 
 def call_native(request, *args, program='outreach-note-chain', timeout=30,
-                label='Note-chain', input_bound=None, kill_group=False):
+                label='Note-chain', input_bound=None, kill_group=False, diagnostic=None):
     raw = canonical(request)
     require(len(raw.encode()) <= (MAX_JSON if input_bound is None else input_bound),
             label + ' input exceeds bound')
@@ -52,6 +52,9 @@ def call_native(request, *args, program='outreach-note-chain', timeout=30,
     result = run([str(ENGINE_ROOT / 'rust/target/release' / program), *args],
                  input=raw, text=True, capture_output=True, timeout=artifact_io_timeout(timeout), check=True)
     require(len(result.stdout.encode()) <= 32 * 1024 * 1024, label + ' response exceeds bound')
+    if diagnostic is not None:
+        for line in result.stderr.splitlines():
+            diagnostic(line)
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError as error:

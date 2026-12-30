@@ -1,5 +1,6 @@
 """SQLite and Release adapter for the native ledger journal."""
 import json
+import re
 import sys
 import time
 
@@ -17,7 +18,15 @@ def valid_pointer(pointer):
 def native(operation, pointer, *args, **values):
     return call_native({'schema':'outreach.cma-journal.v1', 'operation':operation,
                         'pointer':pointer, **values}, *args,
-                       program='outreach-creation-recovery', label='CMA journal')
+                       program='outreach-creation-recovery', label='CMA journal',
+                       diagnostic=prepared_diagnostic)
+
+
+def prepared_diagnostic(line):
+    # Native stderr may contain other failures. Forward only the content-free
+    # warning grammar; the bound and table accounting remain Rust decisions.
+    if re.fullmatch(r'journal-receipt-large bytes=[0-9]+ bound=[0-9]+ largest_table=[a-z_]+', line):
+        run_log.journal_diagnostic(line)
 
 
 def restore(ledger, pointer):

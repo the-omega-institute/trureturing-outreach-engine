@@ -85,6 +85,7 @@ pub enum EnvelopeKind {
     Decision,
     PoolAdopt,
     FailedRequeue,
+    StagingRequeue,
     OwnerDraftClose,
     FirstContactRederive,
     ShortnoteReopen,
@@ -153,7 +154,7 @@ pub fn verify_typed_envelope(signed: &Value, key: &[u8], kind: EnvelopeKind) -> 
             "reason",
             "signature",
         ],
-        EnvelopeKind::ShortnoteReopen => &[
+        EnvelopeKind::ShortnoteReopen | EnvelopeKind::StagingRequeue => &[
             "schema_version",
             "action",
             "task_id",
@@ -232,8 +233,13 @@ pub fn verify_typed_envelope(signed: &Value, key: &[u8], kind: EnvelopeKind) -> 
     {
         return Ok(false);
     }
-    if matches!(kind, EnvelopeKind::ShortnoteReopen)
-        && (signed["action"] != "shortnote-reopen"
+    let action = match kind {
+        EnvelopeKind::ShortnoteReopen => Some("shortnote-reopen"),
+        EnvelopeKind::StagingRequeue => Some("requeue-held-staging"),
+        _ => None,
+    };
+    if let Some(action) = action
+        && (signed["action"] != action
             || signed["schema_version"] != 1
             || !signed["task_id"].is_string())
     {

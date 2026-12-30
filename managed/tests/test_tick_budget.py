@@ -12,9 +12,9 @@ from unittest.mock import Mock, patch
 
 from fixture_clock import patch_sleep
 from fixture_config import use_cli_config
-from managed import control, delivery, mathesis_delivery
+from managed import control, delivery, mathesis_delivery, note_chain, run_log
 from managed.queue import canonical, digest
-from managed.tick import Tick, units
+from managed.tick import SaveReserveReached, Tick, units
 from test_tasks import CMA, Ledger, Releases, request
 from test_tasks import use_fixture_workflow_revisions
 
@@ -619,6 +619,252 @@ class TickBudgetTests(unittest.TestCase):
             with self.subTest(value=value), patch.dict('os.environ', {'OUTREACH_COORDINATOR_JOB_STARTED_AT': value}):
                 with self.assertRaisesRegex(ValueError, 'coordinator job start'):
                     Tick(clock=self.clock)
+
+    def job(self, elapsed, **overrides):
+        env = {'OUTREACH_COORDINATOR_JOB_STARTED_AT': '1000', **overrides}
+        self.enterContext(patch.dict('os.environ', env))
+        wall = self.enterContext(patch_sleep('managed.tick.time'))
+        wall.time = Mock(return_value=1000 + elapsed)
+        return wall.time
+
+    def test_save_cutoff_caps_floor_grace_and_dedicated_units(self):
+        wall = self.job(100, OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS='1000',
+                        OUTREACH_SAVE_RESERVE_SECONDS='420', OUTREACH_TICK_BUDGET_SECONDS='1200')
+        tick = Tick(clock=self.clock)
+        self.assertEqual(tick.deadline - tick.started, 480)
+        self.clock.advance(479)
+        for name in ('delivery', 'note-chain'):
+            tick.reserve(name, 30, floor=name == 'delivery', dedicated=name == 'note-chain')
+            tick.current = name
+            self.assertEqual(tick.limit(), tick.started + 480)
+            self.assertTrue(tick.allow(name, 'last'))
+        self.clock.advance(1)
+        for name in ('delivery', 'note-chain'):
+            tick.current = name
+            self.assertFalse(tick.allow(name, 'too-late'))
+        wall.assert_called_once_with()
+
+    def test_note_chain_does_not_turn_a_reserve_stop_into_a_connector_error(self):
+        self.job(710)
+        tick = Tick(clock=self.clock)
+        ledger = Ledger(self.remote, self.folder)
+        self.addCleanup(ledger.tasks.close)
+        tick.bind(ledger)
+        def slow_policy(request, option):
+            self.assertEqual(option, '--policy')
+            self.clock.advance(10)
+            return json.loads(note_chain.POLICY.read_text())
+        config = {'note_chain': {'enabled': True, 'mathesis': 'shadow'}}
+        with patch.object(note_chain, 'call_native', side_effect=slow_policy), \
+                patch.object(note_chain, '_advance') as advance, self.assertRaises(SaveReserveReached):
+            note_chain.advance(ledger, config, self.folder, self.folder)
+        advance.assert_not_called()
+        self.assertEqual(ledger.connector_errors, [])
+        self.assertIsNone(tick.current)
+
+    def test_reserve_uses_largest_full_attempt_not_sum_or_journal(self):
+        self.job(50, OUTREACH_TICK_BUDGET_SECONDS='1200')
+        public = []
+        token = run_log.OUTPUT.set(public.append)
+        self.addCleanup(run_log.OUTPUT.reset, token)
+        tick = Tick(clock=self.clock)
+        self.assertEqual(tick.limit() - tick.started, 670)
+        with tick.measure('snapshot-full'):
+            self.clock.advance(200)
+        with self.assertRaises(TimeoutError), tick.measure('snapshot-full'):
+            self.clock.advance(210)
+            raise TimeoutError('Synthetic full snapshot timeout')
+        with tick.measure('snapshot-full'):
+            self.clock.advance(20)
+        with tick.measure('snapshot-journal'):
+            self.clock.advance(15)
+        self.assertEqual(tick.limit() - tick.started, 610)
+        self.assertEqual(tick.timings['snapshot-full'], (430, 3))
+        self.assertTrue(any(line.startswith('tick-save-reserve ') and 'reserve=420.000s' in line
+                            and 'snapshot_max=210.000s' in line for line in public), public)
+        self.clock.advance(165)
+        self.assertFalse(tick.allow('setup', 'late'))
+
+    def test_no_job_clock_or_independent_budget_keeps_legacy_deadlines(self):
+        with patch.dict('os.environ', {'OUTREACH_SAVE_RESERVE_SECONDS': 'bad'}, clear=True), \
+                redirect_stderr(io.StringIO()) as log:
+            tick = Tick(clock=self.clock)
+            with tick.measure('snapshot-full'):
+                self.clock.advance(400)
+            self.assertEqual(tick.limit() - tick.started, 540)
+            self.assertNotIn('tick-save-reserve', log.getvalue())
+            # The original admission samples time before starting the slice.
+            # An advancing clock distinguishes that order from a frozen clock.
+            times = iter([100, 101, 102, 103])
+            tick = Tick(clock=lambda: next(times))
+            tick.reserve('automation', 0, dedicated=True)
+            tick.current = 'automation'
+            self.assertTrue(tick.allow('automation', 'first'))
+            self.assertFalse(tick.allow('automation', 'second'))
+        self.job(900, OUTREACH_SAVE_RESERVE_SECONDS='bad')
+        self.assertEqual(Tick(seconds=15, clock=self.clock).deadline, self.clock() + 15)
+        with patch.dict('os.environ', {'OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS': '0',
+                                       'OUTREACH_SAVE_RESERVE_SECONDS': '360'}):
+            with self.assertRaisesRegex(ValueError, 'coordinator job timeout'):
+                Tick(clock=self.clock)
+
+    def test_save_reserve_bounds_are_inclusive_and_relative_to_job_timeout(self):
+        self.job(90)
+        ledger = Ledger(self.remote, self.folder)
+        self.addCleanup(ledger.tasks.close)
+        for timeout, raw, expected, invalid in [
+            (1000, '60', 60, False), (1000, '360', 360, False), (1000, '500', 500, False),
+            (1000, '59.9', 360, True), (1000, '500.1', 360, True), (600, '990', 300, True),
+            (1000, '-1', 360, True), (1000, 'nan', 360, True), (1000, 'inf', 360, True), (1000, '', 360, True),
+        ]:
+            env = {'OUTREACH_COORDINATOR_JOB_TIMEOUT_SECONDS': str(timeout), 'OUTREACH_SAVE_RESERVE_SECONDS': raw}
+            with self.subTest(raw=raw, timeout=timeout), patch.dict('os.environ', env):
+                ledger.connector_errors.clear()
+                tick = Tick(clock=self.clock)
+                tick.bind(ledger)
+                self.assertEqual(tick.save_reserve, expected)
+                self.assertEqual(tick.save_deadline - tick.started, timeout - 90 - expected)
+                self.assertEqual(bool(ledger.connector_errors), invalid)
+
+    def test_bad_save_reserve_still_restores_ingests_and_records_one_safe_error(self):
+        self.seed([])
+        self.job(90)
+        for raw in ('invalid-synthetic-value', '990'):
+            with self.subTest(raw=raw), patch.dict('os.environ', {'OUTREACH_SAVE_RESERVE_SECONDS': raw}):
+                log, status = self.run_tick()
+                self.assertIn('reserve=360.000s', log)
+                self.assertIn('tick-phase ingest ', log)
+                error, = status['connector_errors']
+                self.assertIn('OUTREACH_SAVE_RESERVE_SECONDS', error['error'])
+                self.assertNotIn(raw, error['error'])
+                self.assertEqual(self.saved_connector_errors(), [error])
+
+    def saved_connector_errors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Ledger(self.remote, folder)
+            try:
+                row = ledger.tasks.db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
+                return json.loads(row[0])
+            finally:
+                ledger.tasks.close()
+
+    def test_only_a_tick_that_started_work_clears_previous_connector_errors(self):
+        self.seed([])
+        self.job(720)
+        with patch.dict('os.environ', {'OUTREACH_SAVE_RESERVE_SECONDS': 'bad'}):
+            _, status = self.run_tick()
+        previous = status['connector_errors']
+        self.assertTrue(previous)
+        self.assertEqual(self.saved_connector_errors(), previous)
+        self.run_tick()
+        self.assertEqual(self.saved_connector_errors(), previous)
+        self.job(710)
+
+        def slow_ingest(*args, **kwargs):
+            self.clock.advance(10)
+            return []
+
+        with patch.object(Ledger, 'ingest', side_effect=slow_ingest):
+            log, status = self.run_tick()
+        self.assertIn('tick-phase ingest ', log)
+        self.assertNotIn('tick-phase oracle-capacity ', log)
+        self.assertEqual(status['connector_errors'], [])
+        self.assertEqual(self.saved_connector_errors(), [])
+
+    def test_only_final_save_if_preparation_or_restore_uses_the_work_window(self):
+        self.seed(['invented-late'])
+        download = self.remote.download
+        for prep, restore in [(721, 0), (690, 30)]:
+            with self.subTest(prep=prep, restore=restore):
+                self.job(prep)
+                def slow_restore(name, folder):
+                    self.clock.advance(restore)
+                    return download(name, folder)
+                with patch.object(self.remote, 'download', side_effect=slow_restore), \
+                        patch.object(Ledger, 'ingest') as ingest, \
+                        patch('managed.delivery.sendable_backlog') as backlog, \
+                        patch('managed.note_chain.advance') as notes:
+                    log, status = self.run_tick()
+                backlog.assert_not_called()
+                ingest.assert_not_called()
+                notes.assert_not_called()
+                self.assertFalse(self.cma.reads)
+                self.assertIn('tick-save-reserve ', log)
+                self.assertIn('reserve=360.000s', log)
+                self.assertNotIn('tick-phase ingest ', log)
+                self.assertEqual(log.count('tick-phase final-save '), 1)
+                self.assertEqual(status['counts'], {'running': 1})
+
+    def test_slow_full_ingest_checkpoint_stops_following_phases_and_preserves_input(self):
+        self.seed([])
+        control.stage(request('invented-held-over'), 'request', self.remote, self.folder)
+        self.job(90)
+        upload = self.remote.upload
+        def slow_upload(path):
+            if path.name.startswith('state-'):
+                self.clock.advance(350)
+            upload(path)
+        with patch.object(self.remote, 'upload', side_effect=slow_upload), \
+                patch('managed.control.advance') as advance, patch('managed.note_chain.advance') as notes:
+            log, _ = self.run_tick()
+        advance.assert_not_called()
+        notes.assert_not_called()
+        self.assertIn('reserve=700.000s', log)
+        self.assertIn('snapshot_max=350.000s', log)
+        self.assertNotIn('tick-phase oracle-capacity ', log)
+        self.assertEqual(log.count('tick-phase final-save '), 1)
+        self.assertEqual(self.rows()['invented-held-over']['state'], 'queued')
+
+    def test_overrun_finishes_current_phase_and_defers_even_dedicated_next_phase(self):
+        self.seed([])
+        self.job(100)
+        calls = []
+        def slow_advance(ledger, *args, **kwargs):
+            self.clock.advance(620)
+            ledger.tasks.add(request('invented-completed-unit'))
+            ledger.connector_errors.append({'connector': 'invented', 'error': 'synthetic failure'})
+            calls.append('finished')
+        with patch('managed.control.advance', side_effect=slow_advance), \
+                patch('managed.automation.reconcile') as automation, \
+                patch('managed.draft_status.refresh') as drafts:
+            log, status = self.run_tick()
+        self.assertEqual(calls, ['finished'])
+        automation.assert_not_called()
+        drafts.assert_not_called()
+        self.assertNotIn('tick-phase automation ', log)
+        self.assertIn('tick-phase final-save ', log)
+        self.assertEqual(self.rows()['invented-completed-unit']['state'], 'queued')
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Ledger(self.remote, folder)
+            try:
+                state = dict(ledger.tasks.db.execute('SELECT key,payload FROM pipeline_state'))
+                self.assertEqual(json.loads(state['connector_errors']), status['connector_errors'])
+                self.assertEqual(status['connector_errors'][-1]['connector'], 'invented')
+                self.assertEqual(json.loads(state['tick_deferred'])['resume'], 'automation')
+            finally:
+                ledger.tasks.close()
+
+    def test_phase_failure_still_forces_final_save_and_propagates(self):
+        self.seed([])
+        self.job(90)
+        def failed_phase(ledger, *args, **kwargs):
+            ledger.tasks.add(request('invented-before-failure'))
+            self.clock.advance(650)
+            raise RuntimeError('synthetic phase failure')
+        with patch('managed.control.advance', side_effect=failed_phase), \
+                self.assertRaisesRegex(RuntimeError, 'synthetic phase failure'):
+            self.run_tick()
+        self.assertEqual(self.rows()['invented-before-failure']['state'], 'queued')
+
+    def test_final_save_failure_is_never_treated_as_a_budget_stop(self):
+        self.seed([])
+        self.job(730)
+        def fail_save(ledger, force, final, cma):
+            self.assertTrue(force and final)
+            raise TimeoutError('synthetic final checkpoint failure')
+        with patch.object(Ledger, '_save', fail_save), \
+                self.assertRaisesRegex(TimeoutError, 'synthetic final checkpoint failure'):
+            self.run_tick()
 
     def test_exhausted_preparation_still_saves_and_next_tick_resumes(self):
         self.seed(['a', 'b'])

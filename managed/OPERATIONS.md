@@ -313,7 +313,8 @@ be verified, report `Source staging unavailable:`.
 After 30 minutes the coordinator automatically restarts an output-free hold
 with this prefix and no review or delivery activity, up to three times per task.
 Missing paths, truncated trees, verification errors and other permanent failures
-use `Source staging incomplete:` and require operator attention without a restart.
+use `Source staging incomplete:` and require operator attention. There is no
+automatic restart for this prefix.
 
 Hosted feed synchronization and delivery share the disposable
 `pages-feed-cache.json` asset in the private `outreach-control` Release. Each
@@ -343,8 +344,19 @@ cache miss (capped at five minutes) and the optional helper (one minute).
 Each second of preparation beyond 90 seconds reduces the shared 540-second
 tick allowance by one second, down to zero. Faster preparation gives no extra
 time. For example, 296 seconds of preparation leave 334 seconds. The tick uses
-a monotonic clock from then on. In-flight operations and required checkpoints
-can still run past this cooperative deadline.
+a monotonic clock from then on, so restoring the ledger also consumes time.
+
+The 18-minute coordinator job reserves 360 seconds for the final save by
+default. Set the Actions variable `OUTREACH_SAVE_RESERVE_SECONDS` to change
+that minimum. The reserve grows to at least twice the longest individual
+`snapshot-full` attempt in this tick. A 240-second checkpoint therefore
+moves the cutoff for new work from job second 720 to second 600. Dedicated
+slices and floor grace also stop at this cutoff. If preparation or restore
+already used the work window, the coordinator goes straight to the final save.
+`tick-save-reserve` reports remaining job time, the reserve, the longest
+full snapshot and time left before the cutoff. In-flight operations and
+required checkpoints still finish, so a slow upload can exceed the timeout.
+Ticks without the job-start variable retain their ordinary stage budgets.
 
 The retirement budget share also protects queued work in empty groups when a
 slot may create a Sandbox, including a due replacement; the check creates nothing.
@@ -840,6 +852,22 @@ class names. It continues after upload errors and exits nonzero after printing
 the JSON if any upload failed or no request was staged. Check the receipts
 and reconcile uncertain uploads before retrying.
 
+After fixing access to the pinned sources, retry a local or remote staging hold with
+
+```sh
+python3 -m managed.control requeue-held-staging --task shortnote-invented-id \
+  --reason "Restored access to the pinned source files."
+```
+
+The command stages a signed request for one `held` task. Its result must have
+outcome `hold` and a report or headline beginning exactly `Source staging incomplete`.
+The writer rechecks the request hash, ledger revision, result and current line
+head. It refuses other holds, including family holds and reviewer HOLDs.
+The old execution moves to `execution_history`. The same task returns to
+`queued` with its original pins, `note_round` and `review_revisions`, even at
+`automation.max_revisions`. Only the ledger row version advances. Replaying
+the same signed request has no effect. A later staging hold needs a fresh request.
+
 Use `shortnote-reopen` to return a PASSed short note for revision or to grant
 one more revision after a BOUNCE exhausts the automatic review budget.
 
@@ -1311,6 +1339,7 @@ staging receipt.
 
 The coordinator retains `Source staging incomplete:` holds for operator
 attention, including verification failures such as a mismatched blob SHA.
+Once the original inputs can be verified, use `requeue-held-staging` above.
 The [legacy short-note pin repair](#legacy-short-note-source-pins) below
 covers one missing-path case. In a split checkout the local pool waits for
 the coordinator to replace a queued legacy short-note request before launch.
@@ -2338,10 +2367,11 @@ Use `python3.12 -m managed.local_run list --kinds shortnote,mathesis,firstcontac
 and `python3.12 -m managed.local_run run --task TASK_ID` on a local machine.
 
 A queued restart with a truthy `execution_restart` runs on the local executor
-when its kind is in `sandbox_pool.local_kinds` and the cached prompt is the
-only remaining execution handle. Earlier handles are archived in
-`execution_history`. Production restart labels are `rate-limit-N`, `network-N`
-and `source-staging-N`. A current result or review still prevents local execution.
+when its kind is in `sandbox_pool.local_kinds` and it has no live execution
+handles except an optional cached prompt. Earlier handles are archived in
+`execution_history`. Restart labels include `rate-limit-N`, `network-N`,
+`source-staging-N` and `operator-staging-<digest16>`. A current result or
+review still prevents local execution.
 
 Existing CMA executions continue through provisioning, collection and cleanup.
 A retry that retains a CMA handle, including an uncertain creation or
@@ -2670,15 +2700,13 @@ previous-log read 5 + retained-log I/O 5 + startup allowance 3 + margin 2 =
 **55 seconds**, leaving another **5 seconds** inside the cap.
 Retained-log I/O uses the existing artifact deadline. The subprocess publication
 limit includes fetch, staging, both possible push attempts and activation.
-With the default budget, the shared tick deadline falls within 630 seconds
-of the first step if preparation finishes within that window. Longer
-preparation leaves zero shared time at tick start. The slowest measured tick
-took 700 seconds, 160 beyond its nominal 540. Allowing for that overrun,
-receipts (60), feed (120), the final quota check (60) and post-job work (20)
-gives **1050 of 1080 seconds**, leaving **30 seconds**. This estimate assumes
-the first step runs promptly. Any delay before it, preparation beyond 630
-seconds or additional overrun reduces that margin. The 18-minute job
-timeout remains the hard limit.
+With the default budget, shared work ends by job second 630. Longer
+preparation leaves zero shared time at tick start. The final save takes
+priority over receipts, feed synchronization and the final quota check.
+For example, if work stops at the default cutoff of 720 seconds and the
+save takes 150 seconds, at most 210 seconds remain in the 18-minute job.
+The optional steps may run out of time. Check `tick-save-reserve` and
+`tick-phase final-save` when diagnosing a timeout.
 
 ## Mail HTML and quoted replies
 

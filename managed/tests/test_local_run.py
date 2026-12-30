@@ -438,6 +438,33 @@ class LocalRunTests(unittest.TestCase):
                 local_run.main(['list', '--kinds', 'shortnote'])
                 self.assertCountEqual([line.split('\t')[0] for line in output.getvalue().splitlines()], expected)
 
+    def test_failed_and_large_requeues_cannot_reuse_an_archived_local_session(self):
+        tasks = self.ledger.tasks
+        config = {'sandbox_pool': {'local_kinds': ['shortnote']}}
+        for action in ('requeue-failed', 'requeue-large'):
+            with self.subTest(action=action):
+                row = tasks.add(dict(request(action, kind='shortnote'), policy_revision='b' * 40))
+                failed = tasks.update(row['id'], row['revision'], 'failed', {
+                    'executor': 'local-codex', 'local_session_id': 'prior', 'error_class': 'request-too-large'})
+                binding = dict(task_id=row['id'], request_hash=row['request_hash'])
+                if action == 'requeue-failed':
+                    value = control.sign_review(dict(binding, schema_version=1, failed_revision=failed['revision'],
+                                                     reason='Synthetic retry'), 'fixture-key')
+                    control.requeue_failed_task(self.ledger, value, 'fixture-key')
+                else:
+                    control.requeue_large_task(self.ledger, binding)
+
+                selected, current = local_run._pool_selection(tasks, {'shortnote'}, config)
+                queued = selected[row['id']]
+                self.assertEqual(queued['data']['execution_history'], [failed['data']])
+                self.assertNotIn('restart_sessions', current[row['id']])
+                directory = self.directory / action
+                directory.mkdir()
+                (directory / 'binding.json').write_text(canonical(dict(binding, task_revision=row['revision'])))
+                with patch.object(local_run.subprocess, 'run') as native, self.assertRaisesRegex(ValueError, 'obsolete'):
+                    local_run.execute(queued, self.remote, directory, config, None)
+                native.assert_not_called()
+
     def test_restart_never_reuses_an_unbound_or_unverified_receipt(self):
         row = self.ledger.tasks.add(request('note', kind='shortnote'))
         prior = dict(task_id=row['id'], request_hash=row['request_hash'], task_revision=row['revision'])

@@ -843,6 +843,7 @@ impl<T: GhTransport, C: Credential, B: Backoff> GitHubSnapshots<T, C, B> {
             "mathesis-",
             "prompt-requeue-",
             "failed-requeue-",
+            "staging-requeue-",
             "owner-draft-close-",
             "shortnote-reopen-",
             "firstcontact-rederive-",

@@ -40,7 +40,7 @@ from .tasks import (ACTIVE, CORRESPONDENCE_KINDS, KINDS, Tasks, POLICY_IDENTITY_
 from .registry import email, firstcontact_gate, gate_reads
 from .thread_staging import (answer_continuation, effective_inputs, later_inbound_task,
                              newer_conversation_task, LEGACY_RESOLUTION_REASON)
-from .tick import Tick, allowed, artifact_io_budget, artifact_io_timeout, measure, phase, unit, units
+from .tick import SaveReserveReached, Tick, allowed, artifact_io_budget, artifact_io_timeout, measure, phase, unit, units
 from .lanes import at_share, interleave, lane as lane_of, summary as lane_summary, validate as validate_lanes
 from .sandbox_pool import kind_routes, local_kind, local_queued
 from . import note_closure, note_revisions, recheck, sandbox_lifecycle
@@ -565,7 +565,7 @@ JOURNAL_CLEANUP_SECONDS=30
 SNAPSHOT_READ_GRACE_SECONDS=1200
 SNAPSHOT_READ_GRACE_MAX_EXTRA=6
 SNAPSHOT_READ_ATTEMPTS=3
-INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','owner-draft-close-','shortnote-reopen-','firstcontact-rederive-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
+INPUT_PREFIXES=('request-','local-result-','submission-review-','review-','decision-','draft-revision-','mathesis-','prompt-requeue-','failed-requeue-','staging-requeue-','owner-draft-close-','shortnote-reopen-','firstcontact-rederive-','pool-adopt-','pool-clear-check-','task-clear-check-','independent-review-reset-','journal-resolution-',BACKFILL_PREFIX+'-',PRIOR_WORK_BACKFILL+'-')
 SAVE_INTERVAL=45
 INGEST_REJECTION_LIMIT=3
 
@@ -856,6 +856,8 @@ class Ledger:
                     requeue_large_task(self,value)
                 elif name.startswith('failed-requeue-'):
                     requeue_failed_task(self,value,review_secret)
+                elif name.startswith('staging-requeue-'):
+                    requeue_held_staging_task(self,value,review_secret)
                 elif name.startswith('owner-draft-close-'):
                     from .owner_drafts import close, MailboxUnavailable
                     try:close(self.tasks,value,review_secret,mailbox)
@@ -2634,6 +2636,35 @@ def requeue_failed_task(ledger,value,secret):
                 'execution_restart':'operator-'+event[:16]}
         ledger.tasks._update(row['id'],row['revision'],'queued',queued)
         ledger.tasks.db.execute('INSERT INTO control_events VALUES(?,?)',(event,canonical(value)))
+
+
+def staging_requeue_plan(tasks, row, value, secret, *, seen=False):
+    """Pass the current row and physical lineage order to the native recovery gate."""
+    from .note_chain import call_native
+    plan = call_native({
+        'schema': 'outreach.staging-requeue.v1', 'row': row, 'envelope': value, 'key': secret,
+        'seen': seen, 'delivery_attempted': tasks.delivery_attempted(row['id']),
+        'rows': [] if seen else tasks.lane_rows(line_from=row),
+    }, program='outreach-creation-recovery', label='Staging requeue')
+    require('error' not in plan, plan.get('error'))
+    require(plan == {'replay': True} if seen else
+            plan.get('state') == 'queued' and set(plan['data']) == {'execution_history', 'execution_restart'},
+            'Invalid staging requeue plan')
+    return plan
+
+
+def requeue_held_staging_task(ledger, value, secret):
+    require(isinstance(value, dict) and isinstance(value.get('task_id'), str), 'Invalid staging requeue request')
+    tasks = ledger.tasks
+    event = digest(value)
+    with tasks.tx():
+        seen = tasks.db.execute('SELECT 1 FROM control_events WHERE id=?', (event,)).fetchone()
+        row = tasks.get(value['task_id'])
+        plan = staging_requeue_plan(tasks, row, value, secret, seen=bool(seen))
+        if plan.get('replay'):
+            return
+        tasks._update(row['id'], row['revision'], plan['state'], plan['data'])
+        tasks.db.execute('INSERT INTO control_events VALUES(?,?)', (event, canonical(value)))
 
 
 def runtime_requeue(data):
@@ -5235,7 +5266,28 @@ def finished(tick,name):
         tick.finished.add(name)
 
 
+def _record_connector_errors(ledger):
+    db=ledger.tasks.db;value=canonical(ledger.connector_errors)
+    old=db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
+    if not old or old[0]!=value:
+        db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('connector_errors',value))
+
+
 def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
+    ingest_errors = []
+    work_started = False
+    try:
+        tick.check_work()
+        work_started = True
+        _work_phases(ledger, config, folder, tick, oracle_fetcher, ingest_errors)
+    except SaveReserveReached:
+        # Only a save-only tick with no new errors keeps the previous diagnostics.
+        if work_started or ledger.connector_errors:
+            _record_connector_errors(ledger)
+    return ingest_errors, ledger.connector_errors
+
+
+def _work_phases(ledger,config,folder,tick,oracle_fetcher,ingest_errors):
     from .independent_review import advance as review_independently, enabled as hosted_review_enabled
     from .draft_status import refresh as refresh_draft_status
     from .mailbox import configured, intake, _adapter_method
@@ -5249,11 +5301,6 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     from .prior_work_issues import advance as file_prior_work
     from . import reply_holding
     connector_errors=ledger.connector_errors;mailbox=None;oracle_capacity=None;sent_messages=[]
-    def record_errors():
-        db=ledger.tasks.db;value=canonical(connector_errors)
-        old=db.execute("SELECT payload FROM pipeline_state WHERE key='connector_errors'").fetchone()
-        if not old or old[0]!=value:
-            db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',('connector_errors',value))
     # Ingest remains first so fresh reviews/decisions precede every dependent
     # effect. Rotate the remaining passes, without changing their own gates.
     review_stage = hosted_review_enabled(config) or ledger.tasks.db.execute("""
@@ -5272,6 +5319,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     # tick, whatever the rotation. Deferred intake units resume next tick.
     budget=tick.deadline-tick.started
     from .delivery import sendable_backlog
+    tick.check_work()
     awaiting_mailbox=sendable_backlog(ledger.tasks, config, ROOT)
     for stage,seconds in stage_reserves(budget,awaiting_mailbox=awaiting_mailbox).items():
         # Sent Items recording is cheap but ran 0 pages per tick once setup and
@@ -5294,18 +5342,21 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
     # Ingest keeps a floor: the stage reserves can exceed the whole budget.
     tick.reserve('ingest',ingest_reserve(budget),floor=True)
     # Signed draft closures need the same read adapter as intake and delivery.
+    tick.check_work()
     try:
         mailbox=configured(config,ROOT)
     except Exception as exc:
         connector_errors.append({'connector':'mailbox','error':type(exc).__name__+': '+str(exc)[:300]})
     with phase(ledger,'ingest'),finished(tick,'ingest'):
-        ingest_errors=ledger.ingest(os.environ.get('OUTREACH_REVIEW_KEY'),mailbox=mailbox,config=config)
+        ingest_errors.extend(ledger.ingest(os.environ.get('OUTREACH_REVIEW_KEY'),mailbox=mailbox,config=config))
+        tick.check_work()
         migrate_workflows(ledger.tasks)
         migrate_home_recipients(ledger.tasks,config)
         ledger.save(force=True)  # Compatibility must survive before dependent effects.
     with phase(ledger,'oracle-capacity'):
         with unit(ledger,'setup','oracle-capacity') as ready:
             if ready:oracle_capacity=refresh_oracle_capacity(ledger,oracle_fetcher)
+    tick.check_work()
     revision=source_head(ENGINE_ROOT)
     # Clear mailbox deferrals recorded before intake had its own lane.
     setup_pending=tick.pending.get('setup',[])
@@ -5330,6 +5381,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
         snapshot = _adapter_method(mailbox, 'sent_snapshot') if mailbox is not None else None
         reply_holding.isolate(ledger,reply_holding.reconcile,ledger,config,ROOT,revision=revision,
                               sent=snapshot or ())
+    tick.check_work()
     # Clear a pipeline deferral recorded before reconciliation had its own slice.
     setup_pending=tick.pending.get('setup',[])
     if 'pipeline' in setup_pending:setup_pending.remove('pipeline')
@@ -5341,9 +5393,10 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                 reconcile(ledger,config,ROOT,revision=revision)
     if reply_budget is not None:
         reply_budget = max(0, reply_budget - (reply_arrivals() - initial_replies))
-    record_errors()
+    _record_connector_errors(ledger)
     # Request stop/delete without waiting (~25 s per retirement at 5 s);
     # later ticks observe the transition and confirm deletion.
+    tick.check_work()
     cma=CMA();cma.retire_wait=0
     for name in stages:
         with phase(ledger,name),finished(tick,name):
@@ -5387,6 +5440,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                 delivered=set()
                 with phase(ledger,'mathesis-delivery'):
                     deliver_mathesis(ledger,config,ROOT,folder,attempted=delivered)
+                tick.check_work()
                 publish_notes(ledger,config,ROOT,folder)
                 with phase(ledger,'mathesis-delivery'):
                     deliver_mathesis(ledger,config,ROOT,folder,attempted=delivered,again=True)
@@ -5398,6 +5452,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                 with unit(ledger,'maintenance','snapshot-prune') as ready:
                     if ready:
                         ledger.save(force=True)  # Preserve the current snapshot before pruning.
+                        tick.check_work()
                         # Only optional maintenance observes the deadline. Pruning
                         # required by save() at the asset limit belongs to that
                         # checkpoint and must finish even after exhaustion.
@@ -5407,6 +5462,7 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
                             connector_errors.append({'connector':'snapshot-prune','error':str(exc)[:300]})
                         finally:ledger.releases.tick=None
                 if hasattr(ledger.releases,'prune_ingested'):
+                    tick.check_work()
                     ledger.releases.tick=tick
                     try:ledger.releases.prune_ingested(ledger.ingestion_receipts())
                     except Exception as exc:
@@ -5416,8 +5472,33 @@ def run_tick(ledger,config,folder,tick,oracle_fetcher=None):
         draft_error=refresh_draft_status(ledger,config,mailbox,sent_messages)
         if draft_error:
             connector_errors.append({'connector':'owner-drafts','error':draft_error})
-    record_errors()
-    return ingest_errors,connector_errors
+    _record_connector_errors(ledger)
+
+
+def _tick_result(ledger, config, folder, tick):
+    def summary():
+        result = status_summary(ledger.tasks, config, ingest_errors, connector_errors)
+        result['retire_deferred'] = len(tick.retire_deferred)
+        return result
+
+    try:
+        tick.bind(ledger)
+        ingest_errors, connector_errors = run_tick(ledger, config, folder, tick)
+        if tick.save_deadline is None:
+            return summary()  # Preserve the original ordering without a job clock.
+    finally:
+        # Always flush progress, including on a phase or accounting error.
+        try:
+            with tick.phase('final-save'):
+                try:
+                    tick.finish()
+                finally:
+                    ledger.save(force=True, final=True)
+        finally:
+            tick.report('snapshot-full')
+            tick.report('snapshot-journal')
+    # The read-only status scan can take time on a large ledger.
+    return summary()
 
 
 def status_summary(tasks,config,ingest_errors=None,connector_errors=None):
@@ -5494,6 +5575,7 @@ def _main(argv=None):
     commands.add_parser('mathesis-test')
     p=commands.add_parser('requeue-large');p.add_argument('--task',required=True)
     p=commands.add_parser('requeue-failed');p.add_argument('--task',required=True,action='append');p.add_argument('--reason',required=True)
+    p=commands.add_parser('requeue-held-staging');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('shortnote-reopen');p.add_argument('--task',required=True);p.add_argument('--reason',required=True)
     p=commands.add_parser('owner-draft-close');p.add_argument('--task',required=True)
     p.add_argument('--superseded-by',required=True);p.add_argument('--reason',required=True)
@@ -5590,6 +5672,21 @@ def _main(argv=None):
                     staged.append({'task_id':task_id,**receipt})
                 result=receipt if len(task_ids)==1 and staged else {'staged':staged,'skipped':skipped,'failed':failed}
             finally:ledger.tasks.close()
+        elif args.action=='requeue-held-staging':
+            require(args.reason.strip(), 'Recovery request needs a reason')
+            secret = review_key()
+            def target(tasks):
+                row = tasks.get(args.task)
+                value = sign_review({'schema_version': 1, 'action': args.action, 'task_id': row['id'],
+                                     'revision': row['revision'], 'request_hash': row['request_hash'],
+                                     'result_hash': digest(row['data'].get('result')), 'reason': args.reason}, secret)
+                staging_requeue_plan(tasks, row, value, secret)
+                return value
+            ledger = operator_ledger(releases, folder, target)
+            try:
+                result = stage(target(ledger.tasks), 'staging-requeue', releases, folder)
+            finally:
+                ledger.tasks.close()
         elif args.action=='shortnote-reopen':
             from . import shortnote_reopen
             shortnote_reopen.native('reason', reason=args.reason)
@@ -5854,11 +5951,8 @@ def _main(argv=None):
                 ledger=Ledger(releases,folder) if tick else operator_ledger(releases,folder)
             try:
                 if tick:
-                    tick.bind(ledger)
-                ingest_errors=[];connector_errors=[]
-                if args.action=='tick':
-                    ingest_errors,connector_errors=run_tick(ledger,config,folder,tick)
-                if args.action=='reviews':
+                    result=_tick_result(ledger,config,folder,tick)
+                elif args.action=='reviews':
                     result=ledger.tasks.reviews()
                 elif args.action=='owner-draft-recovery':
                     from .owner_drafts import recovery_listing
@@ -5869,18 +5963,16 @@ def _main(argv=None):
                     result={'paused':config['paused'],'mailbox_adapter':config.get('mailbox_adapter'),
                             'automatic_mail_enabled':config.get('automation',{}).get('automatic_mail',False),
                             **work(ledger.tasks,ROOT,config)}
-                elif args.action=='tick' or getattr(args,'compact',False):
-                    result=status_summary(ledger.tasks,config,
-                                          ingest_errors if tick else None,connector_errors if tick else None)
-                    if tick:result['retire_deferred']=len(tick.retire_deferred)
+                elif getattr(args,'compact',False):
+                    result=status_summary(ledger.tasks,config)
                 else:
                     from .prior_work_issues import inventory_view as prior_work_view
                     rows=ledger.tasks.all()
                     from .note_chain import refusal_counts as note_chain_refusals
                     result={'schema_version':1,'paused':config['paused'],'tasks':rows,
                             'note_chain_refusals':note_chain_refusals(ledger.tasks),
-                            'admission_errors':ingest_errors,
-                            'connector_errors':connector_errors,
+                            'admission_errors':[],
+                            'connector_errors':[],
                             **prior_work_view(ledger.tasks),
                             **owner_question_health(ledger.tasks),
                             'counts':ledger.tasks.counts()}
@@ -5902,19 +5994,7 @@ def _main(argv=None):
                         for record in ledger.tasks.db.execute(
                             "SELECT id,json_extract(data,'$.cleanup.operator_check') AS operator_check "
                             "FROM tasks WHERE json_type(data,'$.cleanup.operator_check')='object'")]
-            finally:
-                try:
-                    # Also flush progress on an exceptional tick exit. Hard kills
-                    # recover from the last forced intent and replay observations.
-                    if args.action=='tick':
-                        try:
-                            with tick.phase('final-save'):
-                                tick.finish()
-                                ledger.save(force=True,final=True)
-                        finally:
-                            tick.report('snapshot-full')
-                            tick.report('snapshot-journal')
-                finally:ledger.tasks.close()
+            finally:ledger.tasks.close()
     output=(result if isinstance(result, str) else json.dumps(result,ensure_ascii=False,indent=2)+'\n')
     if args.output:args.output.parent.mkdir(parents=True,exist_ok=True);args.output.write_text(output)
     else:print(output,end='')

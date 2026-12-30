@@ -195,6 +195,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == "outreach.staging-requeue.v1" {
+        let response = outreach_core::ingest::staging_requeue(
+            &request["row"],
+            request["rows"].as_array().ok_or("Missing line inventory")?,
+            &request["envelope"],
+            outreach_core::s(&request["key"]).as_bytes(),
+            request["seen"] == true,
+            request["delivery_attempted"]
+                .as_bool()
+                .ok_or("Missing delivery attempt flag")?,
+        )
+        .unwrap_or_else(|e| object([("error", e.to_string().into())]));
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if raw.len() > 32 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
     }
@@ -314,6 +329,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             dumps(&Value::from(order.to_vec()), SerializeOptions::default())?
         );
+        return Ok(());
+    }
+    if request["schema"] == "outreach.coordinator-budget.v2" {
+        let seconds = |field: &str| request[field].as_f64().ok_or("missing coordinator timing");
+        let window = outreach_core::tick_budget::coordinator_window(
+            seconds("budget_seconds")?,
+            seconds("preparation_seconds")?,
+            seconds("timeout_seconds")?,
+            seconds("save_reserve_seconds")?,
+            seconds("longest_snapshot_seconds")?,
+        )?;
+        let response = object([
+            ("shared", window.shared.into()),
+            ("work", window.work.into()),
+            ("reserve", window.reserve.into()),
+            ("remaining", window.remaining.into()),
+        ]);
+        println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
     if request["schema"] == "outreach.coordinator-budget.v1" {

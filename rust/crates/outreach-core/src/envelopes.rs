@@ -223,6 +223,7 @@ pub fn stage(v: &Value, prefix: &str) -> Result<StagedAsset> {
             "local-result",
             "prompt-requeue",
             "failed-requeue",
+            "staging-requeue",
             "owner-draft-close",
             "firstcontact-rederive",
             "pool-adopt",

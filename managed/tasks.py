@@ -121,10 +121,13 @@ def unstarted(row):
 
 
 def local_restart(row):
-    """A queued restart may reuse the task locally if only its prompt remains."""
+    """Only an operator staging retry can reuse a local session without a prompt."""
     data = row['data']
-    if row['state'] != 'queued' or not data.get('execution_restart') or 'prompt' not in data:
+    restart = data.get('execution_restart')
+    if row['state'] != 'queued' or not restart:
         return False
+    if 'prompt' not in data:
+        return isinstance(restart, str) and restart.startswith('operator-staging-') and unstarted(row)
     # A local hold can leave a null prompt. All other handles still count by
     # presence, including null placeholders for uncertain CMA operations.
     remaining = data.copy()
@@ -525,7 +528,7 @@ class Tasks:
             self._update(row['id'], row['revision'], 'no-reply', data)
         return True
 
-    def lane_rows(self):
+    def lane_rows(self, *, line_from=None):
         """Project only lane/lineage fields in SQLite, excluding bulky payloads.
 
         Keep the shape consumed by correspondence.linked_contacts and lanes;
@@ -539,6 +542,19 @@ class Tasks:
             return {key:field(column,f'{path}.{key}') for key in
                     ('result_id','problem_id','id','result_ids','problem_ids')}
         inputs=ids('request','inputs')
+        where, params = '', ()
+        if line_from is not None:
+            # The operator needs the target and later peers in physical arrival
+            # order. Do not decode earlier executions or entire thread bodies.
+            where = ' WHERE kind=? AND rowid >= (SELECT rowid FROM tasks WHERE id=?)'
+            params = (line_from['kind'], line_from['id'])
+            inputs['note'] = obj({'task_id': field('request', 'inputs.note.task_id')})
+            inputs['paper'] = obj({'id': field('request', 'inputs.paper.id')})
+            inputs['thread_id'] = field('request', 'inputs.thread_id')
+            inputs['latest_inbound_message_id'] = field('request', 'inputs.latest_inbound_message_id')
+            inputs['thread_record'] = obj({'id': field('request', 'inputs.thread_record.id')})
+            inputs['thread_ref'] = obj({k: field('request', 'inputs.thread_ref.' + k)
+                                        for k in ('thread_id', 'internetMessageIds')})
         inputs['kind_tag']=field('request','inputs.kind_tag')
         inputs.update({key:field('request','inputs.'+key) for key in ('owner_ids','reply_origin_task_id')})
         inputs['mailbox_observation']=obj({'email':"COALESCE("+field('request','inputs.mailbox_observation.email')+",'')"})
@@ -560,12 +576,16 @@ class Tasks:
             delivery[envelope]=("CASE WHEN json_extract(data,'$.mathesis_delivery."+envelope+
                                 "') IS NOT NULL AND json_extract(data,'$.mathesis_delivery."+envelope+
                                 "') != '{}' THEN "+delivery[envelope]+" ELSE NULL END")
-        data=obj({'pool_group':field('data','pool_group'),'pool_lane':field('data','pool_lane'),
-                  'publication_loop':obj(ids('data','publication_loop')),
-                  'mathesis_delivery':obj(delivery)})
+        data={'pool_group':field('data','pool_group'),'pool_lane':field('data','pool_lane'),
+              'publication_loop':obj(ids('data','publication_loop')),
+              'mathesis_delivery':obj(delivery)}
+        if line_from is not None:
+            data['thread_inputs'] = obj({k: field('data', 'thread_inputs.' + k)
+                                         for k in ('thread_id', 'latest_inbound_message_id')})
+        data=obj(data)
         request=obj({'inputs':obj(inputs)})
         return [{**dict(row),'request':json.loads(row['request']),'data':json.loads(row['data'])}
-                for row in self.db.execute(f'SELECT id,owner,kind,state,{request} AS request,{data} AS data FROM tasks ORDER BY rowid')]
+                for row in self.db.execute(f'SELECT id,owner,kind,state,{request} AS request,{data} AS data FROM tasks{where} ORDER BY rowid', params)]
 
     def pool_rows(self):
         """Bounded live Agent references for status, without prompts or results."""

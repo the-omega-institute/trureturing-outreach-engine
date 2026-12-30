@@ -17,7 +17,7 @@ import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
-from fixture_config import use_cli_config
+from fixture_config import test_config, use_cli_config
 from managed import control, credentials, local_run, operator_snapshot
 from managed.location import ENGINE_ROOT
 from managed.tests.fixture_clock import patch_sleep
@@ -626,6 +626,12 @@ esac
         self.assertFalse((self.directory / 'attempts').exists())
 
     def test_pool_restarts_an_admitted_local_hold_in_the_same_workspace(self):
+        self.restart_local_hold(operator=False)
+
+    def test_pool_restarts_an_operator_staging_hold_in_the_same_workspace(self):
+        self.restart_local_hold(operator=True)
+
+    def restart_local_hold(self, *, operator):
         config = {'sandbox_pool': {'groups': [], 'local_kinds': ['shortnote']}}
         source = self.home / 'synthetic-ledger'
         source.mkdir()
@@ -636,8 +642,9 @@ esac
         ledger.save(force=True)
         self.enterContext(patch.object(control, 'Releases', return_value=releases))
         self.enterContext(patch.object(control, 'load_config', return_value=config))
-        result = dict(schema_version=1, task_id=row['id'], outcome='hold', packet=None, artifacts=[],
-                      report='Source staging unavailable: transport timeout')
+        report = ('Source staging incomplete: missing pinned file' if operator else
+                  'Source staging unavailable: transport timeout')
+        result = dict(schema_version=1, task_id=row['id'], outcome='hold', packet=None, artifacts=[], report=report)
         (self.home / 'hold').write_text(json.dumps(result))
         with redirect_stdout(io.StringIO()):
             local_run.main(['run', '--task', row['id'], '--workspace', str(self.workspace)])
@@ -645,10 +652,18 @@ esac
         held = ledger.tasks.get(row['id'])
         self.assertEqual(held['state'], 'held')
         prior = (self.directory / 'staged.json').read_bytes()
-        data = control.execution_restart(held, dict(held['data'], source_staging_retries=1),
-                                         held['data'].get('prompt'), 'source-staging-1')
-        retry = ledger.tasks.update(row['id'], held['revision'], 'queued', data)
-        ledger.save(force=True)
+        if operator:
+            with patch.object(control, 'load_config', return_value=test_config()), redirect_stdout(io.StringIO()) as output:
+                control.main(['requeue-held-staging', '--task', row['id'], '--reason', 'Pinned files restored.'])
+            marker = 'operator-staging-' + json.loads(output.getvalue())['sha256'][:16]
+            self.assertFalse(ledger.ingest('fixture-key', config=config))
+            retry = ledger.tasks.get(row['id'])
+        else:
+            marker = 'source-staging-1'
+            data = control.execution_restart(held, dict(held['data'], source_staging_retries=1),
+                                             held['data'].get('prompt'), marker)
+            retry = ledger.tasks.update(row['id'], held['revision'], 'queued', data)
+            ledger.save(force=True)
         (self.home / 'codex').write_text(CODEX.replace('remote-session', 'retry-session'))
         (self.home / 'hold').write_text(json.dumps(dict(result, report='Synthetic review needed.')))
         steps = []
@@ -670,7 +685,7 @@ esac
         self.assertFalse(ledger.ingest('fixture-key', config=config))
         admitted = ledger.tasks.get(row['id'])
         self.assertEqual(admitted['data']['execution_history'], [held['data']])
-        self.assertEqual(admitted['data']['execution_restart'], 'source-staging-1')
+        self.assertEqual(admitted['data']['execution_restart'], marker)
         self.assertEqual(admitted['data']['local_session_id'], 'retry-session')
 
     def test_only_local_pinned_policy_uses_nyxid_for_github(self):

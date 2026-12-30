@@ -316,6 +316,17 @@ Missing paths, truncated trees, verification errors and other permanent failures
 use `Source staging incomplete:` and require operator attention. There is no
 automatic restart for this prefix.
 
+Build scientific PDFs with the verified staged `managed/runtime.py` on Linux
+`x86_64`/`aarch64` or macOS (Darwin) `arm64`/`x86_64`, including local lanes and
+the Mac Studio pool. From the task workspace run
+`python3 "$engine/managed/runtime.py" --runtime .runtime/tex --source deliverables/note.tex --output deliverables`
+with the actual main source. A supported macOS host satisfies the required PDF
+build; continue the task there. The installer verifies the pinned official
+Tectonic 0.17.0 archive and keeps the binary and cache inside the task. Its receipt
+records the target triple, and a receipt for a different triple requires a fresh
+installation. Keep the runtime and cache out of delivered artifacts. Rebuild and
+visually inspect the final PDF.
+
 Hosted feed synchronization and delivery share the disposable
 `pages-feed-cache.json` asset in the private `outreach-control` Release. Each
 job downloads it to a temporary directory outside the private data checkout

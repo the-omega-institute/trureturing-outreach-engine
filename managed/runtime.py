@@ -2,6 +2,9 @@
 
 The runtime belongs inside the current CMA task or local mail workspace. It is
 never installed into the control repository or a shared machine environment.
+For the first real macOS build, record `otool -L` and `codesign -dv` of the
+installed binary in its evidence, since the official apple-darwin archive's
+dynamic library dependencies have not been verified offline.
 """
 import argparse
 import hashlib
@@ -17,26 +20,36 @@ from urllib.request import Request, urlopen
 
 VERSION = '0.17.0'
 DISTRIBUTIONS = {
-    'x86_64': ('x86_64', '8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7'),
-    'aarch64': ('aarch64', 'b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8'),
+    ('Linux', 'x86_64'): ('x86_64-unknown-linux-musl',
+                          '8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7'),
+    ('Linux', 'aarch64'): ('aarch64-unknown-linux-musl',
+                          'b10954a95404f3ab2328d2fa59a5ebab8e657f893fab096f98be8db7c0c979b8'),
+    ('Darwin', 'arm64'): ('aarch64-apple-darwin',
+                         'a3f1cac7c5678f01661a92212f58480ae3b0634115d880dbc59e2953ded45667'),
+    ('Darwin', 'x86_64'): ('x86_64-apple-darwin',
+                          '7c90ef5b6ddb1eb1937e4337add5237b79338e4b9676459fa91187d24d6cdf80'),
 }
 
 
 def install(root):
     root = Path(root).resolve()
-    if platform.system() != 'Linux' or platform.machine() not in DISTRIBUTIONS:
-        raise ValueError('The pinned CMA runtime supports Linux x86_64/aarch64')
-    arch, expected = DISTRIBUTIONS[platform.machine()]
+    system, machine = platform.system(), platform.machine()
+    if (system, machine) not in DISTRIBUTIONS:
+        raise ValueError('The pinned TeX runtime supports Linux x86_64/aarch64 and '
+                         'macOS (Darwin) arm64/x86_64; '
+                         f'unsupported platform: {system} {machine}')
+    target, expected = DISTRIBUTIONS[(system, machine)]
     root.mkdir(parents=True, exist_ok=True)
     binary = root / 'tectonic'
     receipt = root / 'tectonic.json'
     if binary.is_file() and receipt.is_file():
         known = json.loads(receipt.read_text())
-        if (known.get('archive_sha256') == expected and
+        if (known.get('target_triple') == target and
+                known.get('archive_sha256') == expected and
                 known.get('binary_sha256') == hashlib.sha256(binary.read_bytes()).hexdigest()):
             return binary
     url = ('https://github.com/tectonic-typesetting/tectonic/releases/download/'
-           f'tectonic%40{VERSION}/tectonic-{VERSION}-{arch}-unknown-linux-musl.tar.gz')
+           f'tectonic%40{VERSION}/tectonic-{VERSION}-{target}.tar.gz')
     req = Request(url, headers={'User-Agent': 'trureturing-outreach/runtime'})
     with urlopen(req, timeout=60) as response:
         raw = response.read(30 * 1024 * 1024 + 1)
@@ -54,7 +67,8 @@ def install(root):
     result = subprocess.run([str(binary), '--version'], check=True, capture_output=True, text=True)
     if VERSION not in result.stdout:
         raise ValueError('Unexpected installed TeX version')
-    receipt.write_text(json.dumps({'version': VERSION, 'url': url, 'archive_sha256': expected,
+    receipt.write_text(json.dumps({'version': VERSION, 'target_triple': target,
+                                  'url': url, 'archive_sha256': expected,
                                   'binary_sha256': hashlib.sha256(content).hexdigest()}, indent=2) + '\n')
     return binary
 
@@ -72,6 +86,7 @@ def compile_pdf(source, output, runtime):
         location = task_runtime / folder
         location.mkdir(parents=True, exist_ok=True)
         environment[variable] = str(location)
+    environment['TECTONIC_CACHE_DIR'] = str(task_runtime / 'cache')
     fonts = task_runtime / 'fonts.conf'
     if not fonts.exists():
         fonts.write_text('<?xml version="1.0"?>\n<fontconfig><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n')

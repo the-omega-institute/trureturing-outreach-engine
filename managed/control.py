@@ -1628,7 +1628,9 @@ service, e.g. GET /api/v1/skills/research-paper-writing-rigor; a missing local i
 is never a reason to HOLD. Unselected author order/license is a needs-decision question,
 not a HOLD. A shortnote task must deliver rebuildable
 LaTeX, a readable PDF, exact claim/source/verification evidence and checked references.
-For scientific PDFs, use the verified staged managed/runtime.py. From the task
+For scientific PDFs, use the verified staged managed/runtime.py on Linux x86_64/aarch64
+or macOS (Darwin) arm64/x86_64, including local lanes and the Mac Studio pool.
+A supported macOS host is sufficient for the required PDF build. From the task
 workspace run python3 "$engine/managed/runtime.py" --runtime .runtime/tex --source deliverables/note.tex
 --output deliverables (substitute the actual main source). This installs the
 checksum-pinned official Tectonic engine in the task only. Never retain the

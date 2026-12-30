@@ -219,14 +219,25 @@ impl Parser<'_> {
 /// Unpaired surrogates and nonfinite floats cannot produce canonical UTF-8 bytes
 /// and are rejected even if a later duplicate key would overwrite them.
 pub fn parse(input: &str) -> Result<Value> {
-    parse_mode(input, false, false)
+    parse_mode(input, false, false, |_, _| {})
 }
 /// Parse reviewed documents without silently replacing duplicate object keys.
 pub fn parse_unique(input: &str) -> Result<Value> {
-    parse_mode(input, false, true)
+    parse_unique_located(input, |_, _| {})
 }
 
-fn parse_mode(input: &str, ingestion: bool, unique: bool) -> Result<Value> {
+/// Like parse_unique, also reporting the decoded key and byte offset of each
+/// top-level field's value. Use the locations only after a successful parse.
+pub fn parse_unique_located(input: &str, locate: impl FnMut(&str, usize)) -> Result<Value> {
+    parse_mode(input, false, true, locate)
+}
+
+fn parse_mode(
+    input: &str,
+    ingestion: bool,
+    unique: bool,
+    mut locate: impl FnMut(&str, usize),
+) -> Result<Value> {
     let mut parser = Parser {
         input,
         pos: 0,
@@ -243,6 +254,9 @@ fn parse_mode(input: &str, ingestion: bool, unique: bool) -> Result<Value> {
             Some(value) => value,
             None => {
                 parser.whitespace();
+                if let [Frame::Object(_, key)] = stack.as_slice() {
+                    locate(key, parser.pos);
+                }
                 let next = input.as_bytes().get(parser.pos);
                 if matches!(next, Some(b'[' | b'{')) && stack.len() >= MAX_DEPTH {
                     return Err(Error::new("JSON nesting exceeds 512 containers"));
@@ -321,7 +335,7 @@ pub fn decode_input(raw: &[u8]) -> Result<Value> {
 
 /// Decode a response string as json.loads, preserving its original newline positions.
 pub fn decode_json(text: &str) -> Result<Value> {
-    parse_mode(text, true, false)
+    parse_mode(text, true, false, |_, _| {})
 }
 
 /// Decode UTF-8 with Python's codec diagnostics, without changing JSON text.
@@ -347,6 +361,25 @@ pub fn decode_utf8(raw: &[u8]) -> Result<&str> {
 
 #[cfg(test)]
 mod unique_tests {
+    #[test]
+    fn locations_point_at_root_values_in_the_original_utf8_input() {
+        let raw = "{ \"α\": {\"title\": 1}, \"ti\\u0074le\":\r\n  \"Test\", \"notes\": [] }";
+        let mut fields = Vec::new();
+        let value = super::parse_unique_located(raw, |key, offset| {
+            fields.push((key.to_owned(), offset));
+        })
+        .unwrap();
+        assert_eq!(value, super::parse_unique(raw).unwrap());
+        assert_eq!(
+            fields,
+            [
+                ("α".into(), raw.find("{\"title\"").unwrap()),
+                ("title".into(), raw.find("\"Test\"").unwrap()),
+                ("notes".into(), raw.find("[]").unwrap()),
+            ]
+        );
+    }
+
     #[test]
     fn reviewed_keys_are_unique_after_unescaping_at_every_depth() {
         for raw in [

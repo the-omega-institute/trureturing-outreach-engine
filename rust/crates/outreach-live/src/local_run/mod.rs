@@ -7,7 +7,7 @@ pub use reservation::{RESERVATION, Recovered, Reservation};
 #[cfg(test)]
 mod tests;
 mod transfer;
-pub use transfer::{MAX_REPAIR_BYTES, repair_members};
+pub use transfer::{MAX_REPAIR_BYTES, read_repair_member, repair_members};
 mod transport;
 use outreach_canon::{Value, digest};
 use outreach_core::inputs_bundle::ReleasePlan;

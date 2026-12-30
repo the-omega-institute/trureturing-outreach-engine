@@ -287,6 +287,28 @@ pub(crate) fn admit(
 /// The legacy adapter transports selected text only, never PDFs or archives.
 pub fn request(request: &Value) -> Result<Value> {
     let mut files = inputs("shortnote", &request["result"])?;
+    if let Some(workflow) = request.get("workflow") {
+        let rules = super::repair::Rules::read(workflow)?;
+        let required = array(&request["result"]["artifacts"])
+            .iter()
+            .filter(|a| rules.as_ref().is_some_and(|r| r.selected(a, &files)))
+            .map(|a| a["name"].clone())
+            .collect::<Vec<_>>();
+        if let Some(readbacks) = request.get("files") {
+            for name in &required {
+                files[s(name)] = readbacks[s(name)].clone();
+            }
+            let error = rules.and_then(|r| r.check(&request["result"], &files).err());
+            return Ok(object([(
+                "repair",
+                error.map(|e| string(e.to_string())).unwrap_or(Value::Null),
+            )]));
+        }
+        return Ok(object([
+            ("files", files),
+            ("provenance", Value::Array(required)),
+        ]));
+    }
     if let Some(readbacks) = request.get("files") {
         for (name, slot) in files.as_object_mut().into_iter().flatten() {
             *slot = readbacks[name].clone();

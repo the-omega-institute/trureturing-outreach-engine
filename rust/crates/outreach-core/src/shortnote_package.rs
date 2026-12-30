@@ -4,6 +4,9 @@ use crate::{Result, Value, array, s, string, validation::require};
 use std::collections::BTreeSet;
 
 pub mod presentation;
+mod pronouns;
+mod provenance;
+pub(crate) mod repair;
 
 const METADATA_FIELDS: [&str; 10] = [
     "abstract",

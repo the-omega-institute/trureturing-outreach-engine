@@ -1,6 +1,7 @@
 //! Local file adapters for signing/building and in-memory ingestion replay.
 use super::*;
 use outreach_canon::{canonical, sha256, sign_review};
+use outreach_cli::policy::{shortnote_workflow, workflow_files};
 use outreach_core::{
     envelopes,
     ingest::{InputAsset, Replay, logical_dump},
@@ -77,20 +78,7 @@ fn secret(args: &mut Vec<String>) -> Result<Vec<u8>> {
     Err("Configure the local reviewer-only key file or OUTREACH_REVIEW_KEY".into())
 }
 fn workflow_value(kind: &str, root: &Path, engine: &Path) -> outreach_canon::Result<Value> {
-    workflow(kind, false, |path| {
-        let overlay = root.join("policy/managed").join(path);
-        let path = if !path.ends_with(".py") && overlay.is_file() {
-            overlay
-        } else {
-            engine.join("managed").join(path)
-        };
-        match fs::read_to_string(path) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(outreach_canon::Error::new(e.to_string())),
-        }
-    })
-    .map(Value::String)
+    outreach_canon::digest(&workflow_files(kind, root, engine)?).map(Value::String)
 }
 struct OutputPolicy {
     overwrite: bool,
@@ -891,6 +879,8 @@ fn replay(
         read.map_err(|_| outreach_canon::Error::new("Recorded artifact is unavailable"))
     };
     let mut replay = Replay::new(snapshot, generation, now, &environment, &resource);
+    let research = |request: &Value| shortnote_workflow(root, engine, request);
+    replay.shortnote_workflow = Some(&research);
     replay.restore()?;
     let manifest = inputs.join("assets.json");
     let metadata = if manifest.is_file() {

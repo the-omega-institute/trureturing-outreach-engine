@@ -499,6 +499,8 @@ fn run(case: &Value, previous: &mut Option<Value>) -> Result<bool> {
         &env,
         &resource,
     );
+    let research = |_: &Value| Ok(case["shortnote_workflow"].clone());
+    replay.shortnote_workflow = Some(&research);
     replay.clock_value = case["now"].clone();
     replay.stage_update_times = array(&case["update_times"])
         .iter()

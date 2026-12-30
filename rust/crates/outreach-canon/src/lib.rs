@@ -12,7 +12,9 @@ mod value;
 mod workflow;
 
 pub use identity::*;
-pub use parser::{decode_input, decode_json, decode_utf8, parse, parse_unique};
+pub use parser::{
+    decode_input, decode_json, decode_utf8, parse, parse_unique, parse_unique_located,
+};
 pub use serde_json::Value;
 pub use serializer::{SerializeOptions, canonical, dumps};
 pub use signing::*;

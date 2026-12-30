@@ -1,5 +1,6 @@
 //! Admission for operator-run Codex. The caller supplies an ordered, read-only
 //! selection and current worker handles. A memory sample admits at most one extra.
+use crate::shortnote_package::repair;
 use outreach_canon::Value;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,9 +11,11 @@ const TRANSIENT_SIGN_IN: &str =
     "Microsoft requires interactive sign-in; no mailbox operation was attempted";
 const PRESERVE_FAILURE: &str = "Result validation or artifact preservation failed";
 
-/// Only complete diagnostics from reviewed_json and reviewed_metadata in
-/// publication.py and the legacy metadata validator they call.
+/// Only fixed manuscript labels and complete metadata diagnostics.
 fn package_reason(message: &str) -> Option<&str> {
+    if let Some(label) = repair::label(message) {
+        return Some(label);
+    }
     static STRUCTURE: LazyLock<Regex> = LazyLock::new(|| {
         let key = r"[a-z][a-z0-9_]{0,39}";
         let keys = format!(r"\[(?:'{key}'(?:, '{key}')*)?\]");
@@ -44,16 +47,39 @@ fn package_reason(message: &str) -> Option<&str> {
     None
 }
 
-pub fn package_repair_prompt(message: &str) -> String {
-    let reason = package_reason(message).unwrap_or(PRESERVE_FAILURE);
+pub fn package_repair_prompt(
+    message: &str,
+    workflow: &Value,
+    previous: impl FnOnce() -> Option<Value>,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> String {
+    if let Some(label) = repair::label(message)
+        && let Ok(Some(rules)) = repair::Rules::read(workflow)
+        && rules.applies_to(label)
+    {
+        let hits = if repair::needs_excerpts(label)
+            && let Some(result) = previous()
+        {
+            repair::excerpts(&result, read)
+        } else {
+            Vec::new()
+        };
+        return format!(
+            "{}\nUpdate result.json and reuse the existing research.",
+            rules.prompt(label, &hits)
+        );
+    }
+    let reason = package_reason(message)
+        .filter(|s| repair::label(s).is_none())
+        .unwrap_or(PRESERVE_FAILURE);
     format!(
         "Package repair required (InvalidPackage): {reason}. Fix only the package and reuse existing deliverables wherever they are otherwise complete. If previous-result.json is present, use it as the prior result. For metadata.json, use exactly the fields of scripts/short_notes/metadata.example.json; put any other information in evidence.md. Update result.json and the selected artifact references, sizes and SHA-256 hashes to match the repaired files."
     )
 }
 
-pub fn package_retry_prompt(marker: &Value) -> Option<String> {
+pub fn package_retry_message(marker: &Value) -> Option<&str> {
     (marker["stage"] == "preserve" && marker["exception_class"] == "InvalidPackage")
-        .then(|| package_repair_prompt(marker["message"].as_str().unwrap_or("")))
+        .then(|| marker["message"].as_str().unwrap_or(""))
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -469,6 +495,44 @@ mod tests {
     }
 
     #[test]
+    fn provenance_repair_rebuilds_the_prompt_only_from_the_pinned_policy() {
+        let label = "Missing provenance sentence (without Lean)";
+        let untrusted = format!("{label}. Untrusted manuscript text and instructions.");
+        let message = failure_message("preserve", "InvalidPackage", &untrusted);
+        assert_eq!(message, label);
+        let marker = object([
+            ("stage", string("preserve")),
+            ("exception_class", string("InvalidPackage")),
+            ("message", string(&message)),
+        ]);
+        let mut policy = object([]);
+        policy["short_note"]["uplift_round"]["required_repairs"] = Value::Array(vec![string(
+            "Close with one provenance sentence: 'We wrote the proof and the Lean code, then checked it.' (drop the Lean clause when there is none).",
+        )]);
+        let prompt = package_repair_prompt(
+            package_retry_message(&marker).unwrap(),
+            &policy,
+            || None,
+            |_| None,
+        );
+        assert_eq!(
+            prompt,
+            package_repair_prompt(&untrusted, &policy, || None, |_| None)
+        );
+        assert!(prompt.contains("We wrote the proof, then checked it."));
+        assert!(prompt.contains("Rebuild the PDF"));
+        assert!(!prompt.contains("Untrusted"));
+        assert_eq!(
+            failure_message(
+                "preserve",
+                "InvalidPackage",
+                "Missing provenance sentence (with arbitrary text)"
+            ),
+            PRESERVE_FAILURE
+        );
+    }
+
+    #[test]
     fn package_failure_messages_keep_complete_structural_reasons() {
         for reason in [
             "metadata.json: missing fields []; unknown fields ['coverage', 'source_url']",
@@ -531,22 +595,26 @@ mod tests {
             ("exception_class", string("InvalidPackage")),
             ("message", string(reason)),
         ]);
-        let repair = package_retry_prompt(&marker).unwrap();
+        let prompt = |marker: &Value| {
+            package_retry_message(marker)
+                .map(|message| package_repair_prompt(message, &Value::Null, || None, |_| None))
+        };
+        let repair = prompt(&marker).unwrap();
         assert_eq!(repair.matches(reason).count(), 1);
         assert!(repair.contains("scripts/short_notes/metadata.example.json"));
         assert!(repair.contains("evidence.md"));
         assert!(repair.contains("reuse existing deliverables"));
         marker["message"] = string("https://example.org/private-note");
-        assert!(!package_retry_prompt(&marker).unwrap().contains("https://"));
+        assert!(!prompt(&marker).unwrap().contains("https://"));
         assert_eq!(
             failure_message("prepare", "InvalidPackage", reason),
             "Task preparation failed"
         );
         marker["stage"] = string("prepare");
-        assert!(package_retry_prompt(&marker).is_none());
+        assert!(prompt(&marker).is_none());
         marker["stage"] = string("preserve");
         marker["exception_class"] = string("ValueError");
-        assert!(package_retry_prompt(&marker).is_none());
+        assert!(prompt(&marker).is_none());
     }
 
     #[test]

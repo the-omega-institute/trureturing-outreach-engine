@@ -80,6 +80,15 @@ class StagingTests(unittest.TestCase):
             return control.task_prompt({'kind': kind, 'request': task, 'data': {}},
                                        {'service': 'api-github-pat', 'user_service_id': 'sample-connection'})
 
+    def test_prompt_uses_staged_runtime_for_linux_and_macos_pdf_builds(self):
+        for kind in control.KINDS - {'daily'}:
+            with self.subTest(kind=kind):
+                text = ' '.join(self.prompt(True, kind).split())
+                self.assertIn('verified staged managed/runtime.py on Linux x86_64/aarch64', text)
+                self.assertIn('macOS (Darwin) arm64/x86_64, including local lanes and the Mac Studio pool', text)
+                self.assertIn('A supported macOS host is sufficient for the required PDF build', text)
+                self.assertIn('python3 "$engine/managed/runtime.py" --runtime .runtime/tex', text)
+
     def test_prompt_verifies_blobs_for_each_pin_layout(self):
         for split in (False, True):
             for kind in control.KINDS:
@@ -240,7 +249,7 @@ print(json.dumps([digests, sorted(imports)]))
                     self.check_runtime(engine, Path(tmp), env)
 
     def check_runtime(self, engine, task, env):
-        # Exercise the actual CLI offline on non-Linux hosts, replacing only Tectonic installation.
+        # Exercise the actual CLI offline, replacing only Tectonic installation.
         output = task / 'deliverables'
         output.mkdir()
         (output / 'note.tex').write_text('Synthetic source')

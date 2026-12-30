@@ -1716,17 +1716,25 @@ echo '{"type":"thread.started","thread_id":"invented-session"}'
     def test_pool_retries_unconfirmed_cleanup_then_stages_without_new_execution(self):
         marker = self.home / 'limit-cleanup'
         marker.touch()
+        saved = self.directory / 'remote-reservation.json'
         steps = []
+        # Retry-After and the cleanup sweep may span a variable number of polls.
+        # Stop on a terminal status. The deadline only guards against a hang.
+        deadline = time.monotonic() + 60
         def observe(status):
             steps.append(status)
             if status.get('cleanup_pending') and marker.exists():
+                self.assertTrue(json.loads(saved.read_text())['retry_ms'])
+                self.assertTrue((self.directory / 'result.json').exists())
                 marker.unlink()
                 (self.home / 'args').unlink()
-            if status['staged'] or len(steps) >= 18:
+            if status['staged'] or status['unresolved'] or time.monotonic() >= deadline:
                 signal.raise_signal(signal.SIGTERM)
         with redirect_stdout(PoolLog(observe)) as log:
             local_run.main(['pool', '--kinds', 'research', '--workspace', str(self.workspace),
                             '--min-parallel', '1', '--max-parallel', '1', '--timeout', '10'])
+        self.assertFalse(marker.exists())
+        self.assertFalse(saved.exists())
         self.assertEqual(sum(s['staged'] for s in steps), 1)
         self.assertFalse((self.home / 'args').exists())
         self.assertEqual(sum(s['failed'] for s in steps), 1)

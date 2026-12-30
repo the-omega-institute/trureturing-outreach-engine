@@ -1,5 +1,6 @@
 """Offline pool health against a monotonic clock and a synthetic Release."""
 from contextlib import redirect_stderr
+import hashlib
 import io
 import json
 import signal
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import URLError
 
-from managed import control, run_log
+from managed import control, run_log, sandbox_lifecycle
 from managed.cma import CMA, CMARequestError
 from managed.queue import canonical
 from managed.sandbox_pool import SandboxPool
@@ -72,7 +73,7 @@ class HealthDeadlineTests(unittest.TestCase):
         self.assertEqual(pool.available, {'sbx_private_0'})
         self.assertEqual(pool.read('sandbox_pool')[1:], entries[1:])
         self.assertEqual(self.tick.pending['pool-health'], ['sbx_private_1', 'sbx_private_2'])
-        self.assertEqual(self.public.count('pool-health-deferred 2'), 1)
+        self.assertEqual(self.public.count('pool-health-deferred 2 max_streak=1'), 1)
         slow = [line for line in self.public if line.startswith('pool-health-slow ')]
         self.assertEqual(len(slow), 1)
         self.assertIn('8.000s', slow[0])
@@ -116,7 +117,7 @@ class HealthDeadlineTests(unittest.TestCase):
         self.assertFalse(pool.read('sandbox_retired_sbx_cleanup'))
         self.assertFalse(pool.errors)
         self.assertEqual(self.tick.pending['pool-health'], ['sbx_cleanup'])
-        self.assertIn('pool-health-deferred 1', self.public)
+        self.assertIn('pool-health-deferred 1 max_streak=1', self.public)
 
     def test_single_call_and_all_pages_have_separate_caps(self):
         entry = {'sandbox_id': 'sbx_pages', 'state': 'failed', 'agents_placed': 1}
@@ -148,7 +149,137 @@ class HealthDeadlineTests(unittest.TestCase):
         save.assert_not_called()
         self.assertFalse(self.cma.calls)
         self.assertEqual(pool.read('sandbox_pool'), entries)
-        self.assertIn('pool-health-deferred 3', self.public)
+        self.assertIn('pool-health-deferred 3 max_streak=1', self.public)
+
+    def test_local_work_refreshes_idle_grace_on_timeout_and_skipped_unit(self):
+        ids = ['sbx_timeout', 'sbx_skipped']
+        entries = [{'sandbox_id': sid, 'state': 'active', 'agents_placed': 1, 'idle_since': 0}
+                   for sid in ids]
+        legacy = {'sandbox_id': 'sbx_empty', 'state': 'active', 'agents_placed': 0}
+        self.seed('sandbox_pool', entries + [legacy])
+        rows = [{'id': sid, 'state': 'running', 'kind': 'research',
+                 'data': {'sandbox_id': sid, 'agent_id': 'agt_' + sid}} for sid in ids]
+        pool = self.pool(2)
+        def late(path):
+            self.clock.advance(2)
+            return {'status': 'retired'}
+        with patch.object(self.cma, 'request', side_effect=late) as read:
+            pool.health(self.cma, rows=rows)
+        read.assert_called_once_with('/api/v1/sandboxes/sbx_timeout')
+        self.assertEqual(self.tick.pending['pool-health'], ids + ['sbx_empty'])
+        self.assertFalse(pool.available or pool.observed)
+        self.assertEqual(pool.read('sandbox_pool'), [{**e, 'idle_since': 1000} for e in entries] + [legacy])
+        # A later placement can also refresh a deferred entry before its task finishes.
+        self.ledger.tasks.clock = lambda: 1010
+        pool.observe_live(rows)
+        self.assertEqual(pool.read('sandbox_pool'), [{**e, 'idle_since': 1010} for e in entries] + [legacy])
+        self.tick.finish()
+        self.ledger.save(force=True, final=True)
+        self.ledger = self.open()
+        self.ledger.tasks.clock = lambda: 1510
+        pool = self.pool(30)
+        pool.health(self.cma, rows=[])
+        pool.idle(self.cma, rows=[])
+        self.assertEqual([e['idle_since'] for e in pool.entries], [1010, 1010, 1510])
+        self.assertEqual(pool.available, set(ids + ['sbx_empty']))
+        self.assertFalse(pool.failed)
+        self.assertTrue(all(method == 'GET' for _, method, _ in self.cma.calls))
+
+    def test_configured_call_cap_still_yields_to_the_remaining_window(self):
+        self.config['health_call_seconds'] = 4
+        self.seed('sandbox_pool', [{'sandbox_id': sid, 'state': 'active'}
+                                   for sid in ('sbx_first', 'sbx_last')])
+        limits = []
+        def late(path):
+            limits.append(artifact_io_timeout(30))
+            self.clock.advance(limits[-1])
+            return {'status': 'retired'}
+        self.cma.request = late
+        pool = self.pool(6)
+        pool.health(self.cma)
+        self.assertEqual(limits, [4, 2])
+        self.assertEqual(self.tick.pending['pool-health'], ['sbx_first', 'sbx_last'])
+        self.assertEqual(len(pool.entries), 2)
+
+    def test_invalid_call_caps_fail_configuration_before_health_io(self):
+        from fixture_config import test_config
+        from managed.maintenance import check_config
+        config = test_config()
+        for bad in (0, -1, True, None, '5', 1.5):
+            config['sandbox_pool']['health_call_seconds'] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'health_call_seconds'):
+                check_config(config)
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'health_call_seconds'):
+                SandboxPool(self.ledger, config['sandbox_pool'], config['kinds'])
+        self.assertFalse(self.cma.calls)
+
+    def test_slow_pool_transition_only_logs_a_hash(self):
+        sid = 'sbx_private_pause'
+        self.seed('sandbox_pool', [{'sandbox_id': sid, 'state': 'active'}])
+        pool = self.pool(60)
+        pool.health(self.cma)
+        self.cma.before_lifecycle = lambda *args: self.clock.advance(21)
+        with redirect_stderr(io.StringIO()) as log:
+            pool.transition(self.cma, pool.entries[0], 'pause')
+        digest = hashlib.sha256(sid.encode()).hexdigest()[:10]
+        self.assertIn(f'tick-slow sandbox={digest} pause 21.000s', log.getvalue())
+        self.assertNotIn(sid, log.getvalue())
+
+    def test_deferred_pause_shares_health_priority_without_extending_the_streak(self):
+        sid = 'sbx_pause'
+        self.seed('sandbox_pool', [{'sandbox_id': sid, 'state': 'active'}])
+        pool = self.pool(10)
+        pool.health(self.cma)
+        self.clock.advance(10)
+        pool.transition(self.cma, pool.entries[0], 'pause')
+        self.assertEqual(self.tick.pending['pool-health'], [sid])
+        self.assertFalse(pool.read('sandbox_pool_health_streaks'))
+        self.tick.finish()
+        self.cma.statuses[sid] = TimeoutError('synthetic')
+        pool = self.pool(10)
+        self.assertEqual(self.tick.previous['pool-health'], [sid])
+        pool.health(self.cma)
+        self.assertEqual(pool.read('sandbox_pool_health_streaks'),
+                         {hashlib.sha256(sid.encode()).hexdigest(): 1})
+
+    def test_deferral_streaks_survive_restarts_and_only_clear_their_own_checks(self):
+        ids = ['sbx_private_slow', 'sbx_private_peer']
+        hashes = [hashlib.sha256(sid.encode()).hexdigest() for sid in ids]
+        existing = [{'sandbox_id': ids[0], 'check': {'kind': kind}} for kind in
+                    ('cma-sandbox-cleanup', 'cma-sandbox-replacement')]
+        self.seed('sandbox_pool', [{'sandbox_id': sid, 'state': 'active'} for sid in ids])
+        self.seed('sandbox_pool_operator_checks', existing)
+        self.cma.statuses = {sid: TimeoutError('synthetic') for sid in ids}
+        for n in range(1, 8):
+            if n == 3:
+                del self.cma.statuses[ids[1]]
+            if n == 6:
+                self.cma.statuses[ids[1]] = TimeoutError('synthetic')
+            pool = self.pool(30)
+            pool.health(self.cma)
+            peer = n if n < 3 else max(0, n - 5)
+            expected = {hashes[0]: n}
+            if peer:
+                expected[hashes[1]] = peer
+            self.assertEqual(pool.read('sandbox_pool_health_streaks'), expected)
+            self.assertEqual(self.public.count(f'pool-health-deferred {len(expected)} max_streak={n}'), 1)
+            checks = pool.read('sandbox_pool_operator_checks')
+            self.assertEqual(checks[:2], existing)
+            self.assertEqual(len(checks), 2 + int(n >= 6))
+            if n >= 6:
+                self.assertEqual(checks[2]['sandbox_hash'], hashes[0][:10])
+                self.assertEqual(checks[2]['check']['kind'], 'cma-sandbox-health')
+                self.assertEqual(checks[2]['check']['streak'], n)
+                self.assertNotIn('private', str(checks[2]))
+            self.tick.finish()
+            self.ledger.save(force=True, final=True)
+            self.ledger = self.open()
+        self.cma.statuses.clear()
+        pool = self.pool(30)
+        pool.health(self.cma)
+        self.assertFalse(pool.read('sandbox_pool_health_streaks'))
+        self.assertEqual(pool.read('sandbox_pool_operator_checks'), existing)
+        self.assertNotIn('private', str(self.public))
 
     def test_nine_slow_gets_leave_the_reserved_stage_time_and_no_duplicate_logs(self):
         entries = [{'sandbox_id': f'sbx_synthetic{i}', 'state': 'active', 'agents_placed': 0}
@@ -170,7 +301,7 @@ class HealthDeadlineTests(unittest.TestCase):
         slow = [line for line in self.public if line.startswith('pool-health-slow ')]
         self.assertEqual(len(slow), 7)
         self.assertEqual(len(set(slow)), 7)
-        self.assertEqual(self.public.count('pool-health-deferred 9'), 1)
+        self.assertEqual(self.public.count('pool-health-deferred 9 max_streak=1'), 1)
         self.assertNotIn('sbx_synthetic', str(self.public))
         self.tick.current = 'delivery'
         self.assertTrue(self.tick.allow('delivery', 'still-reserved'))
@@ -256,7 +387,7 @@ class HealthDeadlineTests(unittest.TestCase):
         self.tick.finish()
         self.assertEqual(calls, [('/api/v1/sandboxes/sbx_memory', 4),
                                  ('/api/v1/agents/agt_live/resources', 1)])
-        self.assertEqual(pool.entries, [entry])
+        self.assertEqual(pool.entries, [{**entry, 'idle_since': 1000}])
         self.assertFalse(pool.available)
         self.assertEqual(pool.read('sandbox_pool_memory'), saved)
         self.assertEqual(self.tick.pending['pool-health'], ['sbx_memory'])
@@ -310,6 +441,84 @@ class HealthDeadlineTests(unittest.TestCase):
         self.assertEqual(pool.read('sandbox_pool_cleanup'), [])
         self.assertEqual([k for _, method, k in self.cma.calls if method == 'DELETE'],
                          ['original-sandbox-delete'])
+
+    def test_retiring_after_a_refusal_retries_once_then_observes_the_accepted_key(self):
+        entry = {'sandbox_id': 'sbx_retry', 'state': 'failed', 'agents_placed': 1,
+                 'cleanup_intent': {'key': 'original'},
+                 'cleanup': {'sandbox_delete_requested': False, 'sandbox_delete_attempts': 1,
+                             'sandbox_delete_error': {'status': 409}}}
+        self.seed('sandbox_pool_cleanup', [entry])
+        self.cma.statuses['sbx_retry'] = {'status': 'retiring'}
+        # A retiring GET followed by a failed inventory is still no evidence
+        # that the previously refused DELETE was accepted.
+        request = self.cma.request
+        def incomplete_inventory(path):
+            if 'agents?' in path:
+                raise CMARequestError(503, 'synthetic inventory failure')
+            return request(path)
+        with patch.object(self.cma, 'request', side_effect=incomplete_inventory):
+            pool = self.pool(30)
+            pool.health(self.cma)
+        self.assertEqual(pool.read('sandbox_pool_cleanup')[0]['cleanup'], entry['cleanup'])
+        for _ in range(2):
+            pool = self.pool(30)
+            pool.health(self.cma)
+            cleanup = pool.read('sandbox_pool_cleanup')[0]['cleanup']
+            self.assertTrue(cleanup['sandbox_delete_requested'])
+            self.assertNotIn('sandbox_delete_error', cleanup)
+        self.assertEqual([k for _, method, k in self.cma.calls if method == 'DELETE'],
+                         ['original-sandbox-delete-retry-1'])
+
+    def test_stuck_retiring_after_a_lost_reply_gets_a_bounded_observation_period(self):
+        self.seed('sandbox_pool_cleanup', [{'sandbox_id': 'sbx_wait', 'state': 'failed',
+                                           'cleanup_intent': {'key': 'original'}}])
+        self.cma.statuses['sbx_wait'] = {'status': 'retiring'}
+        for elapsed in (0, 86399, 86400):
+            self.ledger.tasks.clock = lambda: 1000 + elapsed
+            pool = self.pool(30)
+            pool.health(self.cma)
+            cleanup = pool.read('sandbox_pool_cleanup')[0]['cleanup']
+            self.assertEqual(cleanup['sandbox_delete_started_at'], 1000)
+            self.assertEqual(bool(cleanup.get('operator_check')), elapsed == 86400)
+            self.assertFalse(cleanup['sandbox_retired'])
+        self.assertEqual(pool.read('sandbox_pool_operator_checks')[0]['check']['kind'],
+                         'cma-sandbox-cleanup')
+        self.assertTrue(all(method == 'GET' for _, method, _ in self.cma.calls))
+
+    def test_unconfirmed_agent_handle_survives_a_later_unit_failure_and_final_save(self):
+        entries = [{'sandbox_id': 'sbx_' + name, 'state': 'failed', 'agents_placed': 1,
+                    'cleanup_intent': {'key': name}, 'cleanup': {'sandbox_retired': False}}
+                   for name in ('one', 'two')]
+        self.seed('sandbox_pool_cleanup', entries)
+        rows = [{'id': 'one', 'state': 'failed', 'kind': 'research', 'data': {}}]
+        pool = self.pool(30)
+        def request(path, method='GET', body=None, key=None):
+            if 'agents?' in path:
+                return {'items': [{'id': 'agt_one', 'name': 'outreach-one', 'status': 'stopped'}]}
+            if path.endswith('/agt_one'):
+                if method == 'DELETE':
+                    raise TimeoutError('lost reply')
+                return {'status': 'stopped'}
+            return {'status': 'failed'}
+        self.cma.request = request
+        native = sandbox_lifecycle.native
+        def fail_next_window(operation, **values):
+            if operation == 'health-window' and self.tick.pending.get('pool-health'):
+                raise RuntimeError('second unit failed')
+            return native(operation, **values)
+        with patch.object(sandbox_lifecycle, 'native', side_effect=fail_next_window), \
+                self.assertRaisesRegex(RuntimeError, 'second unit failed'):
+            pool.health(self.cma, rows=rows)
+        expected = {'agt_one': {'action': 'delete', 'key': 'one-agent-agt_one-delete',
+                                'accepted': False}}
+        self.assertEqual(pool.read('sandbox_pool_cleanup')[0]['cleanup_intent']['agent_requests'], expected)
+        self.tick.finish()
+        self.ledger.save(force=True, final=True)
+        self.ledger = self.open()
+        restored = self.pool(30)
+        self.assertEqual(restored.failed[0]['cleanup_intent']['agent_requests'], expected)
+        self.assertEqual(restored.failed[1], entries[1])
+        self.assertEqual(self.tick.previous['pool-health'], ['sbx_one'])
 
     def test_lost_agent_readback_keeps_the_handle_even_when_inventory_omits_it(self):
         entry = {'sandbox_id': 'sbx_sweep', 'state': 'failed', 'agents_placed': 1,
@@ -544,7 +753,7 @@ class HealthDeadlineTests(unittest.TestCase):
         self.assertEqual(pool.failed, entries)
         self.assertEqual(len(self.cma.calls), 1)
         self.assertEqual(tick.pending['pool-health'], ['sbx_full_0', 'sbx_full_1'])
-        self.assertIn('pool-health-deferred 2', self.public)
+        self.assertIn('pool-health-deferred 2 max_streak=1', self.public)
 
     def test_lost_pointer_read_does_not_start_an_edit(self):
         entry = {'sandbox_id': 'sbx_pointer', 'state': 'failed', 'agents_placed': 0}
@@ -664,7 +873,7 @@ class HealthDeadlineTests(unittest.TestCase):
         self.assertNotIn('retire-sandboxes', [c.args[0] for c in policy.call_args_list])
         self.assertEqual(calls, [7])
         self.assertEqual(saved, [(tick.save_deadline, None)])
-        self.assertIn('pool-health-deferred 2', self.public)
+        self.assertIn('pool-health-deferred 2 max_streak=1', self.public)
         self.assertNotIn('tick-phase approved ', str(self.public))
         self.assertIn('tick-phase final-save ', str(self.public))
         state = dict(self.open().tasks.db.execute('SELECT key,payload FROM pipeline_state'))

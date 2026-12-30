@@ -210,14 +210,18 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             stream,
             timeout: bounded,
         });
-        if let Some(health) = &self.health
-            && (self.time.monotonic() - now >= bounded.as_secs_f64()
+        if let Some(health) = &self.health {
+            let finished = self.time.monotonic();
+            let mut outcome = health.outcome();
+            outcome.cma_seconds += finished - started;
+            if finished - now >= bounded.as_secs_f64()
                 || matches!(&response, Ok(v) if matches!(v.status, 408 | 504))
                 || matches!(&response, Err(e) if e.kind == crate::ProblemKind::Deadline
-                    || matches!(e.status, Some(408 | 504))))
-        {
-            health.outcome().timed_out = true;
-            return Err(Error::deadline().after_send());
+                    || matches!(e.status, Some(408 | 504)))
+            {
+                outcome.timed_out = true;
+                return Err(Error::deadline().after_send());
+            }
         }
         let response = response.map_err(|e| e.for_method(method).sanitized(token.as_deref()))?;
         if (300..400).contains(&response.status) {

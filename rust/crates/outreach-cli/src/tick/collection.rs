@@ -119,6 +119,17 @@ impl outreach_core::sandbox_pool::HealthRuntime for Time {
     fn defer_health(&mut self, id: &str) {
         self.budget.lock().expect("budget").defer("pool-health", id);
     }
+    fn checkpoint_seconds(&self) -> f64 {
+        *self
+            .clock
+            .checkpoint_seconds
+            .lock()
+            .expect("checkpoint time")
+    }
+    fn health_diagnostic(&mut self, line: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
 }
 impl Runtime for Time {
     fn now(&self) -> f64 {

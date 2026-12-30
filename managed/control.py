@@ -41,7 +41,7 @@ from .registry import email, firstcontact_gate, gate_reads
 from .thread_staging import (answer_continuation, effective_inputs, later_inbound_task,
                              newer_conversation_task, LEGACY_RESOLUTION_REASON)
 from .tick import (SaveReserveReached, Tick, allowed, artifact_io_budget, artifact_io_timeout,
-                   check_health_command, health_io, measure, phase, raise_health_timeout, unit, units)
+                   check_health_command, diagnostic_id, health_io, measure, phase, raise_health_timeout, unit, units)
 from .lanes import at_share, interleave, lane as lane_of, summary as lane_summary, validate as validate_lanes
 from .sandbox_pool import kind_routes, local_kind, local_queued
 from . import note_closure, note_revisions, recheck, sandbox_lifecycle
@@ -3861,7 +3861,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
             if task_id not in pending:pending.append(task_id)
             tick.retire_deferred.add(task_id)
         retry_iso=datetime.fromtimestamp(retry_at,timezone.utc).isoformat()
-        print(f'retire-deferred {task_id} sandbox={sandbox_id[-12:]} retry_at={retry_iso}',
+        print(f'retire-deferred task={diagnostic_id(task_id)} sandbox={diagnostic_id(sandbox_id)} retry_at={retry_iso}',
               file=sys.stderr,flush=True)
     # Limit fresh Sandbox creates after capacity failures in the same group.
     capacity_limited=set()

@@ -355,9 +355,8 @@ class SandboxPool:
         caps={g['name']:g['agents_per_sandbox'] for g in config.get('groups',[]) if 'agents_per_sandbox' in g}
         if hosts:self.group_hosts=hosts
         if caps:self.group_caps=caps
-        if 'revive_stall_seconds' in config:
-            sandbox_lifecycle.native('validate', config=config)
-            self.lifecycle_config={'revive_stall_seconds':config['revive_stall_seconds']}
+        if policy:=sandbox_lifecycle.policy_config(config):
+            self.lifecycle_config=policy
         self.idle_seconds=float(os.environ.get('OUTREACH_POOL_IDLE_PAUSE_SECONDS','600'))
         require(math.isfinite(self.idle_seconds) and self.idle_seconds>=0,
                 'Invalid pool idle pause seconds')
@@ -530,14 +529,14 @@ class SandboxPool:
         if not health_io():self.ledger.save()
         return entry
 
-    def observe_live(self, rows):
+    def observe_live(self, rows, *, live_only=False):
         now=self.ledger.tasks.clock()
         tick=getattr(self.ledger,'tick',None)
         pending=tick.pending.get('pool-health',[]) if tick else ()
         for entry in self.entries:
-            if entry['sandbox_id'] in pending:continue
             if any(live_reference(r,entry) for r in rows):entry['idle_since']=now
-            else:entry.setdefault('idle_since',now)  # Legacy entries start a full grace period.
+            elif not live_only and entry['sandbox_id'] not in pending:
+                entry.setdefault('idle_since',now)  # Legacy entries start a full grace period.
         self.write('sandbox_pool',self.entries)
 
     @recording.pool_operation
@@ -698,9 +697,11 @@ class SandboxPool:
         self.available.clear();self.observed.clear();self.errors=[]
         self.agent_cleanup_remaining=AGENT_CLEANUP_PER_TICK
         rows=self.ledger.tasks.all() if rows is None else rows
-        budget=PoolHealthIO(self.ledger)
+        budget=PoolHealthIO(self.ledger,getattr(self,'lifecycle_config',None))
         old_errors=self.read('sandbox_pool_errors') if budget.tick else []
-        if not budget.tick:self.observe_live(rows)
+        # Local work restarts the idle grace even if the first unit is denied.
+        # A later CMA timeout must roll back only provider-dependent changes.
+        self.observe_live(rows,live_only=budget.tick is not None)
         # Failed entries remain on a cleanup list until their last Agent retires
         # and Sandbox retirement is observed. This also replays a lost DELETE.
         entries={e['sandbox_id']:e for e in [*self.entries,*self.failed]}
@@ -736,6 +737,10 @@ class SandboxPool:
                     self.agent_cleanup_remaining=0
                     if budget.agent_requests:
                         entry['cleanup_intent'].setdefault('agent_requests',{}).update(budget.agent_requests)
+                    # The final snapshot reads SQLite. Persist the handles
+                    # before another unit can abort the pass.
+                    self.write('sandbox_pool',self.entries)
+                    self.write('sandbox_pool_cleanup',self.failed)
                 elif entry!=before or self.entries!=active or self.failed!=failed:
                     # A stalled read writes nothing. Avoid journalling another
                     # copy of the entire pool for every unanswered GET.
@@ -750,13 +755,22 @@ class SandboxPool:
                         self.ledger.tasks.db.execute("DELETE FROM pipeline_state WHERE key='sandbox_pool_replacements'")
                     self.write('sandbox_pool',self.entries)
                     self.write('sandbox_pool_cleanup',self.failed)
-        if budget.tick:
-            deferred=budget.tick.pending.get('pool-health',[])
-            self.errors.extend(e for e in old_errors if e['sandbox_id'] in deferred)
-            if deferred:journal_diagnostic(f'pool-health-deferred {len(deferred)}')
         self.write('sandbox_pool',self.entries)
         self.write('sandbox_pool_cleanup',self.failed)
+        if budget.tick:
+            # Sample before later pause/revive transitions share this lane.
+            deferred=budget.tick.pending.get('pool-health',[])
+            self.errors.extend(e for e in old_errors if e['sandbox_id'] in deferred)
         self.write('sandbox_pool_errors',self.errors)
+        if budget.tick:
+            streaks=self.read('sandbox_pool_health_streaks')
+            if deferred or streaks:
+                checks=self.read('sandbox_pool_operator_checks')
+                update=sandbox_lifecycle.native('health-deferrals',deferred=deferred,
+                                                streaks=streaks,checks=checks)
+                self.write('sandbox_pool_health_streaks',update['streaks'])
+                if update['checks']!=checks:self.write('sandbox_pool_operator_checks',update['checks'])
+                if update['diagnostic']:journal_diagnostic(update['diagnostic'])
         if self.memory and not budget.tick:self.memory.observe(self.entries,cma,rows,self.observed)
         # This debounced progress save is optional. The coordinator's forced
         # final checkpoint runs outside the health I/O window.
@@ -772,8 +786,7 @@ class SandboxPool:
             observed=sandbox_lifecycle.observe(entry,sandbox,now,getattr(self,'lifecycle_config',{}))
             check_health_io()
             if bounded and entry in self.entries:
-                if any(live_reference(r,entry) for r in rows):observed['idle_since']=now
-                else:observed.setdefault('idle_since',now)
+                observed.setdefault('idle_since',now)
             if observed is not entry:
                 entry.clear();entry.update(observed)
             if entry in self.entries and entry.get('lifecycle_stall',{}).get('broken'):
@@ -820,7 +833,8 @@ class SandboxPool:
             if entry in self.failed:
                 cleanup=entry.get('cleanup')
                 if not isinstance(cleanup,dict):cleanup={};entry['cleanup']=cleanup
-                if status=='retiring':cleanup['sandbox_delete_requested']=True
+                if status=='retiring' and not cleanup.get('sandbox_delete_error'):
+                    cleanup['sandbox_delete_requested']=True
                 entry['cleanup_error']=type(exc).__name__+': '+str(exc)[:300]
             self.error(sandbox_id,exc)
 

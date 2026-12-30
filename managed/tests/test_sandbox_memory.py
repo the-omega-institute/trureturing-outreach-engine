@@ -535,6 +535,7 @@ class MaintenanceCommandTests(unittest.TestCase):
             ({'memory_admission': {}}, False, True),
             ({'memory_admission': {}}, True, False),
             ({'revive_stall_seconds': 60}, False, True),
+            ({'health_call_seconds': 10}, False, True),
             ({}, False, False),
         ]:
             with (

@@ -6,6 +6,22 @@ const BOUNDED: &str =
     "Agent or owned Sandbox retirement did not complete after three bounded attempts";
 const TRANSIENT_LIMIT: u64 = 12;
 const ROUTING: &str = "Sandbox GET returned an unclassified 404; verify CMA routing/resource shape";
+pub const WAIT_SECONDS: f64 = 86400.;
+
+/// A retiring observation can follow a lost DELETE response. Waiting for
+/// completion has its own deadline and never consumes a refusal attempt.
+pub fn sandbox_wait_check(id: &str, started: &Value, now: f64) -> Option<Value> {
+    (now - started.as_f64()? >= WAIT_SECONDS).then(|| {
+        object([
+            ("kind", string("cma-sandbox-cleanup")),
+            ("sandbox_id", string(id)),
+            (
+                "reason",
+                string("Sandbox cleanup is still pending after 24 hours of observation"),
+            ),
+        ])
+    })
+}
 
 pub fn sandbox_check(id: &str, gone: bool) -> Value {
     object([

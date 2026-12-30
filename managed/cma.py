@@ -615,11 +615,14 @@ class CMA:
             return {**result,'sandbox_id':sandbox_id,'sandbox_retired':False,'reason':'Additional workspaces found; retained Sandbox',
                     '_agent_deletions':processed}
         result.pop('reason',None);result.pop('foreign_agents',None);result.pop('foreign_agents_since',None)
-        if (sandbox.get('status')=='retiring' and
-                (health_io() or (result.get('sandbox_delete_requested') and not result.get('sandbox_delete_error')))):
-            # A prior DELETE was admitted but its response was lost. Reconcile
-            # the GET state and keep the original key; do not issue a second
-            # DELETE while CMA is already retiring the Sandbox.
+        if (sandbox.get('status')=='retiring' and not result.get('sandbox_delete_error')
+                and (health_io() or result.get('sandbox_delete_requested'))):
+            # A retiring GET could follow a lost reply. Bound that wait without
+            # claiming acceptance. A refusal still needs the next numbered key.
+            started=result.setdefault('sandbox_delete_started_at',now)
+            check=sandbox_lifecycle.native('sandbox-wait-check',sandbox=sandbox_id,
+                                           started=started,now=now)
+            if check:result['operator_check']=check
             return {**result,'sandbox_id':sandbox_id,'sandbox_retired':False,
                     '_agent_deletions':processed}
         sandbox_attempts=int(result.get('sandbox_delete_attempts',0) or 0)
@@ -638,12 +641,17 @@ class CMA:
                 # failed. Preserve that uncertainty and the original key; a
                 # later GET skips replay while CMA reports `retiring`, but
                 # retries the same key if the Sandbox is still active.
+                result.pop('sandbox_delete_error',None)
+                result.setdefault('sandbox_delete_started_at',now)
                 return {**result,'sandbox_id':sandbox_id,'sandbox_retired':False,
                         'sandbox_delete_requested':True,
                         'sandbox_transport_error':CMA._error('delete',exc),
                         '_agent_deletions':processed}
             if getattr(exc,'code',None) not in {400,409,422}:
                 raise
+            result.pop('sandbox_delete_started_at',None)
+            result.pop('sandbox_delete_outcome',None)
+            result.pop('sandbox_transport_error',None)
             updated={**result,'sandbox_id':sandbox_id,'sandbox_retired':False,
                      'sandbox_delete_attempts':sandbox_attempts+1,
                      'sandbox_delete_error':CMA._error('delete',exc),
@@ -652,6 +660,9 @@ class CMA:
                 updated['operator_check']={'kind':'cma-sandbox-cleanup','sandbox_id':sandbox_id,
                     'reason':'Sandbox DELETE was refused after three bounded attempts'}
             return updated
+        result.pop('sandbox_delete_error',None)
+        result.pop('sandbox_transport_error',None)
+        result.setdefault('sandbox_delete_started_at',now)
         result['sandbox_delete_outcome']='accepted'
         try:
             sandbox=health_request(self.request,'/api/v1/sandboxes/'+sandbox_id)

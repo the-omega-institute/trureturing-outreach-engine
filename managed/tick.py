@@ -48,6 +48,10 @@ def health_io():
     return _health_io.get()
 
 
+def diagnostic_id(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:10]
+
+
 def check_health_command(result):
     """A CLI can report a transport timeout before its child timer expires."""
     if health_io() is not None and result.returncode:
@@ -78,7 +82,11 @@ def check_health_io():
 
 
 def health_request(request, *args):
-    """Bound the whole CMA exchange, including DNS and trickling HTTP bodies."""
+    """Apply I/O timeouts and reject late CMA responses.
+
+    A POSIX main-thread alarm can interrupt a trickling HTTP body. DNS
+    resolution in getaddrinfo may delay delivery of SIGALRM until it returns.
+    """
     health=health_io()
     if health is None:
         return request(*args)
@@ -120,8 +128,9 @@ def health_checkpoint(save, *args, **kwargs):
 
 class PoolHealthIO:
     """Bind the native window to the existing CMA, Release and helper ports."""
-    def __init__(self, ledger):
+    def __init__(self, ledger, config=None):
         tick=getattr(ledger,'tick',None)
+        self.config=config
         # Recorded scenarios supply admission decisions without a live clock.
         self.tick=tick if hasattr(tick,'limit') else None
         self.stopped=False
@@ -139,7 +148,7 @@ class PoolHealthIO:
         if not self.stopped and started<limit:
             try:
                 with artifact_io_budget(tick.clock,limit):
-                    window=native('health-window',now=started,limit=limit)
+                    window=native('health-window',now=started,limit=limit,config=self.config)
             except (TimeoutError,subprocess.TimeoutExpired):
                 pass
         if window is None:
@@ -163,7 +172,7 @@ class PoolHealthIO:
             _health_io.reset(token)
             elapsed=tick.clock()-started
             if elapsed>=window['slow_seconds']:
-                unit=('sandbox='+hashlib.sha256(sandbox_id.encode()).hexdigest()[:10]
+                unit=('sandbox='+diagnostic_id(sandbox_id)
                       if sandbox_id is not None else 'checkpoint')
                 journal_diagnostic(f'pool-health-slow {unit} {elapsed:.3f}s '
                                    f'cma={self.cma_seconds:.3f}s save={self.save_seconds:.3f}s')
@@ -377,7 +386,8 @@ class Tick:
         finally:
             elapsed=self.clock()-start
             if step and elapsed>20:
-                print(f'tick-slow {key} {step} {elapsed:.3f}s',file=sys.stderr,flush=True)
+                label='sandbox='+diagnostic_id(key) if lane=='pool-health' else key
+                print(f'tick-slow {label} {step} {elapsed:.3f}s',file=sys.stderr,flush=True)
 
     def finish(self):
         memory=getattr(self,'sandbox_memory',None)

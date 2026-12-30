@@ -644,6 +644,22 @@ class TickBudgetTests(unittest.TestCase):
             self.assertFalse(tick.allow(name, 'too-late'))
         wall.assert_called_once_with()
 
+    def test_save_reserve_rotation_without_a_denied_unit(self):
+        self.job(710)
+        for current, name, expected in (
+                ('advance', None, 'automation'),
+                ('advance', 'advance', 'advance'),
+                ('delivery', None, 'delivery')):
+            with self.subTest(current=current, name=name):
+                tick = Tick(clock=self.clock)
+                tick.order(['advance', 'automation', 'delivery'])
+                tick.current = current
+                self.clock.advance(tick.save_deadline - self.clock())
+                with self.assertRaises(SaveReserveReached):
+                    tick.check_work(name)
+                self.assertEqual(tick.resume, expected)
+                self.assertFalse(tick.pending)
+
     def test_note_chain_does_not_turn_a_reserve_stop_into_a_connector_error(self):
         self.job(710)
         tick = Tick(clock=self.clock)

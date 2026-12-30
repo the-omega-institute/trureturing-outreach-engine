@@ -68,12 +68,17 @@ pub struct RetirementIntent {
 pub trait HealthRuntime {
     fn time_and_limit(&self) -> (f64, f64);
     fn defer_health(&mut self, id: &str);
+    fn health_diagnostic(&mut self, _line: &str) {}
+    fn checkpoint_seconds(&self) -> f64 {
+        0.
+    }
 }
 
 #[derive(Default)]
 pub struct HealthOutcome {
     pub timed_out: bool,
     pub write_started: bool,
+    pub cma_seconds: f64,
     pub agent_requests: std::collections::BTreeMap<String, Value>,
 }
 
@@ -276,17 +281,16 @@ pub(crate) fn observe_entries(
     entries: &mut Value,
     rows: &[Value],
     now: &Value,
-    deferred: &[Value],
+    may_initialize: impl Fn(&Value) -> bool,
 ) {
     for e in entries.as_array_mut().into_iter().flatten() {
-        if !deferred.contains(&e["sandbox_id"]) {
-            observe_idle(e, rows, now);
+        // A local execution restarts the grace period even without a CMA
+        // response. Only an empty legacy entry needs permission to initialize.
+        if rows.iter().any(|row| live_reference(row, e))
+            || (e.get("idle_since").is_none() && may_initialize(&e["sandbox_id"]))
+        {
+            e["idle_since"] = now.clone();
         }
-    }
-}
-fn observe_idle(e: &mut Value, rows: &[Value], now: &Value) {
-    if rows.iter().any(|row| live_reference(row, e)) || e.get("idle_since").is_none() {
-        e["idle_since"] = now.clone();
     }
 }
 pub fn placements(rows: &[Value], entry: &Value) -> i64 {
@@ -395,6 +399,7 @@ impl SandboxPool {
         )?;
         let (limits, kg) = group_config(config, kinds)?;
         sandbox_lifecycle::stall_seconds(config)?;
+        PoolHealthWindow::call_cap(config)?;
         if let Some(memory) = config.get("memory_admission") {
             crate::sandbox_memory::Config::parse(memory)?.validate_fixed(agents as u64)?;
         }
@@ -434,8 +439,10 @@ impl SandboxPool {
                 pool.runtime[field] = values;
             }
         }
-        if let Some(bound) = config.get("revive_stall_seconds") {
-            pool.runtime["lifecycle_config"] = object([("revive_stall_seconds", bound.clone())]);
+        for key in ["revive_stall_seconds", "health_call_seconds"] {
+            if let Some(bound) = config.get(key) {
+                pool.runtime["lifecycle_config"][key] = bound.clone();
+            }
         }
         if let Some(memory) = config.get("memory_admission") {
             pool.runtime["memory_config"] = memory.clone();
@@ -860,13 +867,12 @@ impl SandboxPool {
         Ok(e)
     }
     fn observe_live(&mut self, r: &mut Replay<'_>, rows: &[Value]) -> StageResult<()> {
+        // The shadow keeps health-pass deferrals here. Python's tick.pending
+        // also includes lifecycle transitions deferred later on the same lane.
         let deferred = self.runtime["health_deferred"].clone();
-        observe_entries(
-            &mut self.runtime["entries"],
-            rows,
-            &r.clock_value,
-            array(&deferred),
-        );
+        observe_entries(&mut self.runtime["entries"], rows, &r.clock_value, |id| {
+            !array(&deferred).contains(id)
+        });
         r.set_state("sandbox_pool", self.runtime["entries"].clone())?;
         Ok(())
     }
@@ -1170,9 +1176,13 @@ impl SandboxPool {
         remove(&mut self.runtime, "health_deferred");
         let mut deferred = vec![];
         let old_errors = r.state("sandbox_pool_errors");
-        if budget.is_none() {
-            self.observe_live(r, rows)?;
-        }
+        let call_cap = PoolHealthWindow::call_cap(&self.runtime["lifecycle_config"])?;
+        // Record local work before taking a rollback snapshot or denying the
+        // first unit. A timed-out GET cannot undo a live ledger reference.
+        observe_entries(&mut self.runtime["entries"], rows, &r.clock_value, |_| {
+            budget.is_none()
+        });
+        r.set_state("sandbox_pool", self.runtime["entries"].clone())?;
         let mut ids: Vec<String> = vec![];
         for e in self.entries().iter().chain(self.failed()) {
             let id = s(&e["sandbox_id"]).to_owned();
@@ -1217,7 +1227,7 @@ impl SandboxPool {
             // Keep the pool projection and only the affected auxiliary state.
             let before = if let Some(runtime) = budget.as_deref_mut() {
                 let (now, limit) = runtime.time_and_limit();
-                let Some(window) = PoolHealthWindow::plan(now, limit) else {
+                let Some(window) = PoolHealthWindow::with_call_cap(now, limit, call_cap) else {
                     runtime.defer_health(&id);
                     deferred.push(string(&id));
                     continue;
@@ -1233,6 +1243,8 @@ impl SandboxPool {
                     self.runtime.clone(),
                     keys.map(|key| (r.state(&key), key)),
                     window,
+                    now,
+                    runtime.checkpoint_seconds(),
                 ))
             } else {
                 None
@@ -1247,8 +1259,8 @@ impl SandboxPool {
                     r.now,
                     sandbox_lifecycle::stall_seconds(&self.runtime["lifecycle_config"])?,
                 )?;
-                if budget.is_some() && self.in_pool(&id) {
-                    observe_idle(&mut e, rows, &r.clock_value);
+                if budget.is_some() && self.in_pool(&id) && e.get("idle_since").is_none() {
+                    e["idle_since"] = r.clock_value.clone();
                 }
                 self.put(e.clone());
                 if self.in_pool(&id) && e["lifecycle_stall"]["broken"] == true {
@@ -1352,9 +1364,23 @@ impl SandboxPool {
                 }
                 Ok(())
             })();
-            if let (Some(runtime), Some((pool, states, window))) = (budget.as_deref_mut(), before) {
+            if let (Some(runtime), Some((pool, states, window, started, saved))) =
+                (budget.as_deref_mut(), before)
+            {
                 let outcome = cma.end_health();
                 let (now, limit) = runtime.time_and_limit();
+                let elapsed = now - started;
+                if elapsed >= PoolHealthWindow::SLOW_SECONDS {
+                    runtime.health_diagnostic(&format!(
+                        "pool-health-slow sandbox={} {elapsed:.3}s cma={:.3}s save={:.3}s",
+                        &outreach_canon::sha256(id.as_bytes())[..10],
+                        outcome.cma_seconds,
+                        runtime.checkpoint_seconds() - saved,
+                    ));
+                }
+                // The shadow rejects even a successful unit that returns at
+                // the deadline. Python checks after I/O (check_health_io),
+                // so local work after its final check can finish later.
                 let timed_out = outcome.timed_out
                     || now >= limit.min(window.deadline)
                     || result.as_ref().is_err_and(|error| {
@@ -1409,7 +1435,7 @@ impl SandboxPool {
                     if !e["cleanup"].is_object() {
                         e["cleanup"] = object([]);
                     }
-                    if status == "retiring" {
+                    if status == "retiring" && !truth(&e["cleanup"]["sandbox_delete_error"]) {
                         e["cleanup"]["sandbox_delete_requested"] = true.into();
                     }
                     e["cleanup_error"] = string(format!(
@@ -1422,15 +1448,29 @@ impl SandboxPool {
                 self.error(r, &id, &error)?;
             }
         }
-        if budget.is_some() && !deferred.is_empty() {
-            let errors = self.runtime["errors"].as_array_mut().expect("errors");
-            errors.extend(
-                array(&old_errors)
-                    .iter()
-                    .filter(|e| deferred.contains(&e["sandbox_id"]))
-                    .cloned(),
-            );
-            self.runtime["health_deferred"] = Value::Array(deferred);
+        if let Some(runtime) = budget.as_mut() {
+            let streaks = r.state("sandbox_pool_health_streaks");
+            if !deferred.is_empty() || truth(&streaks) {
+                let checks = r.state("sandbox_pool_operator_checks");
+                let update = sandbox_lifecycle::health_deferrals(&deferred, &streaks, &checks);
+                r.set_state("sandbox_pool_health_streaks", update["streaks"].clone())?;
+                if array(&checks) != array(&update["checks"]) {
+                    r.set_state("sandbox_pool_operator_checks", update["checks"].clone())?;
+                }
+                if let Some(line) = update["diagnostic"].as_str() {
+                    runtime.health_diagnostic(line);
+                }
+            }
+            if !deferred.is_empty() {
+                let errors = self.runtime["errors"].as_array_mut().expect("errors");
+                errors.extend(
+                    array(&old_errors)
+                        .iter()
+                        .filter(|e| deferred.contains(&e["sandbox_id"]))
+                        .cloned(),
+                );
+                self.runtime["health_deferred"] = Value::Array(deferred);
+            }
         }
         self.write(r)?;
         r.set_state("sandbox_pool_errors", self.runtime["errors"].clone())?;

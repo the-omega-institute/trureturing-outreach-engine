@@ -1,10 +1,58 @@
 //! Bounded lifecycle health and replacement quota recovery. The coordinator
 //! supplies observations and persists decisions; this policy performs no I/O.
-use crate::{Value, array, gates::instant_micros, object, s, sandbox_pool::remove, string, truth};
-use outreach_canon::{Error, Result, float};
+use crate::{
+    Value, array, gates::instant_micros, object, s, sandbox_pool::remove, string,
+    tick_budget::PoolHealthWindow, truth,
+};
+use outreach_canon::{Error, Result, float, sha256};
 pub mod cleanup;
 
 pub const REVIVE_STALL_SECONDS: u64 = 7200;
+const HEALTH_CHECK_AFTER: u64 = 6;
+
+/// Replace the streaks on each completed health pass. A different Sandbox
+/// cannot inherit a streak via pool position, and a recovered or removed
+/// Sandbox automatically leaves the watch list. Only the display ID is short.
+pub(crate) fn health_deferrals(deferred: &[Value], previous: &Value, checks: &Value) -> Value {
+    let mut streaks = object([]);
+    let mut checks: Vec<_> = array(checks)
+        .iter()
+        .filter(|item| item["check"]["kind"] != "cma-sandbox-health")
+        .cloned()
+        .collect();
+    let mut longest = 0;
+    for id in deferred {
+        let hash = sha256(s(id).as_bytes());
+        if streaks.get(&hash).is_some() {
+            continue;
+        }
+        let streak = previous[&hash].as_u64().unwrap_or(0).saturating_add(1);
+        streaks[&hash] = streak.into();
+        longest = longest.max(streak);
+        if streak >= HEALTH_CHECK_AFTER {
+            // Health alerts never bind or acknowledge a cleanup action.
+            checks.push(object([
+                ("sandbox_hash", string(&hash[..10])),
+                ("check", object([
+                    ("kind", string("cma-sandbox-health")),
+                    ("streak", streak.into()),
+                    ("reason", string("Repeated pool health deferrals. Check CMA latency and the tick budget.")),
+                ])),
+            ]));
+        }
+    }
+    let count = streaks.as_object().expect("health streaks").len();
+    let diagnostic = if count > 0 {
+        string(format!("pool-health-deferred {count} max_streak={longest}"))
+    } else {
+        Value::Null
+    };
+    object([
+        ("streaks", streaks),
+        ("checks", Value::Array(checks)),
+        ("diagnostic", diagnostic),
+    ])
+}
 
 pub fn stall_seconds(config: &Value) -> Result<u64> {
     match config.get("revive_stall_seconds") {
@@ -205,11 +253,11 @@ pub fn request(input: &Value) -> Result<Value> {
     let now = input["now"].as_f64().unwrap_or(0.);
     match s(&input["operation"]) {
         "health-window" => {
-            use crate::tick_budget::PoolHealthWindow;
             let limit = input["limit"]
                 .as_f64()
                 .ok_or_else(|| Error::new("Missing pool health deadline"))?;
-            Ok(match PoolHealthWindow::plan(now, limit) {
+            let cap = PoolHealthWindow::call_cap(&input["config"])?;
+            Ok(match PoolHealthWindow::with_call_cap(now, limit, cap) {
                 Some(window) => object([
                     ("deadline", float(window.deadline)?),
                     ("call_seconds", float(window.call_seconds)?),
@@ -218,6 +266,11 @@ pub fn request(input: &Value) -> Result<Value> {
                 None => Value::Null,
             })
         }
+        "health-deferrals" => Ok(health_deferrals(
+            array(&input["deferred"]),
+            &input["streaks"],
+            &input["checks"],
+        )),
         "local-checks" => {
             let checks: Vec<_> = array(&input["keys"])
                 .iter()
@@ -248,7 +301,10 @@ pub fn request(input: &Value) -> Result<Value> {
                 Err(error) => object([("error", error.summary["reason"].clone())]),
             },
         ),
-        "validate" => Ok(stall_seconds(&input["config"])?.into()),
+        "validate" => {
+            PoolHealthWindow::call_cap(&input["config"])?;
+            Ok(stall_seconds(&input["config"])?.into())
+        }
         "observe" => observe(
             &input["entry"],
             &input["sandbox"],
@@ -276,6 +332,12 @@ pub fn request(input: &Value) -> Result<Value> {
         }
         "retire-not-ready" => Ok(cleanup::not_ready(&input["error"]).into()),
         "retire-wait" => Ok(cleanup::wait(&input["agent"], &input["sandbox"]).into()),
+        "sandbox-wait-check" => {
+            Ok(
+                cleanup::sandbox_wait_check(s(&input["sandbox"]), &input["started"], now)
+                    .unwrap_or(Value::Null),
+            )
+        }
         "retire-wait-error" => cleanup::wait_error(
             input["result"].clone(),
             &input["cleanup"],
@@ -359,6 +421,31 @@ mod tests {
     use super::*;
     fn json(raw: &str) -> Value {
         outreach_canon::CanonValue::parse(raw).unwrap().into_value()
+    }
+
+    #[test]
+    fn health_streaks_count_passes_and_clear_only_the_recovered_alerts() {
+        let existing = json(r#"[{"sandbox_id":"sbx_a","check":{"kind":"cma-sandbox-cleanup"}}]"#);
+        let mut state = object([("checks", existing.clone())]);
+        let hash = sha256(b"sbx_a");
+        let deferred = [string("sbx_a"), string("sbx_a")];
+        for pass in 1..=7 {
+            state = health_deferrals(&deferred, &state["streaks"], &state["checks"]);
+            assert_eq!(state["streaks"], object([(&hash, pass.into())]));
+            assert_eq!(
+                state["diagnostic"],
+                format!("pool-health-deferred 1 max_streak={pass}")
+            );
+            assert_eq!(array(&state["checks"]).len(), 1 + usize::from(pass >= 6));
+            if pass >= 6 {
+                assert_eq!(state["checks"][1]["sandbox_hash"], &hash[..10]);
+                assert_eq!(state["checks"][1]["check"]["streak"], pass);
+            }
+        }
+        state = health_deferrals(&[string("sbx_b")], &state["streaks"], &state["checks"]);
+        assert_eq!(state["diagnostic"], "pool-health-deferred 1 max_streak=1");
+        assert!(state["streaks"].get(&hash).is_none());
+        assert_eq!(state["checks"], existing);
     }
     fn reviving() -> Value {
         json(

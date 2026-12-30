@@ -967,7 +967,7 @@ fn retire(
                 &mut entries,
                 r.rows("tasks"),
                 &r.clock_value,
-                deferred,
+                |id| !deferred.contains(id),
             );
             r.set_state("sandbox_pool", entries)?;
         }

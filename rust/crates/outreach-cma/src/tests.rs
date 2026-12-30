@@ -1634,6 +1634,7 @@ struct FencedTransport {
 struct HealthClock {
     now: std::sync::Arc<AtomicUsize>,
     deferred: Vec<String>,
+    diagnostics: Vec<String>,
 }
 impl TimePort for HealthClock {
     fn monotonic(&self) -> f64 {
@@ -1652,6 +1653,9 @@ impl outreach_core::sandbox_pool::HealthRuntime for HealthClock {
     }
     fn defer_health(&mut self, id: &str) {
         self.deferred.push(id.into());
+    }
+    fn health_diagnostic(&mut self, line: &str) {
+        self.diagnostics.push(line.into());
     }
 }
 struct SlowInventory {
@@ -1714,6 +1718,16 @@ fn pool_health_deadline_in_inventory_defers_the_sweep_and_skips_later_units() {
         .unwrap();
     assert_eq!(clock.monotonic(), 23.);
     assert_eq!(clock.deferred, ["sbx_a", "sbx_b"]);
+    assert_eq!(
+        clock.diagnostics,
+        [
+            format!(
+                "pool-health-slow sandbox={} 23.000s cma=23.000s save=0.000s",
+                &sha256(b"sbx_a")[..10]
+            ),
+            "pool-health-deferred 2 max_streak=1".to_owned(),
+        ]
+    );
     assert_eq!(pool.runtime["failed"], original);
     assert_eq!(pool.runtime["errors"], json("[]"));
     assert_eq!(saved.load(Ordering::SeqCst), 1);
@@ -1740,6 +1754,68 @@ fn pool_health_deadline_in_inventory_defers_the_sweep_and_skips_later_units() {
             .map(|c| c.timeout.as_secs())
             .collect::<Vec<_>>(),
         [15, 15, 9, 2, 35]
+    );
+}
+
+#[test]
+fn deferred_live_work_refreshes_idle_grace_across_two_ticks() {
+    use outreach_core::{
+        Environment, ingest::Replay, persistence::Ledger, sandbox_pool::SandboxPool,
+    };
+    let env = Environment {
+        config: object([]),
+        tables: object([]),
+        workflow: &|_| Ok(Value::Null),
+    };
+    let tables = json(
+        r#"{"tasks":{"rows":[]},"pipeline_state":{"rows":[
+        {"key":"sandbox_pool","payload":[{"sandbox_id":"sbx_used","state":"active",
+         "agents_placed":1,"idle_since":0}]}]}}"#,
+    );
+    let config = json(r#"{"max_sandboxes":2,"agents_per_sandbox":6,"health_call_seconds":4}"#);
+    let rows = [json(
+        r#"{"id":"one","state":"running","kind":"research",
+                         "data":{"sandbox_id":"sbx_used","agent_id":"agt_one"}}"#,
+    )];
+    let mut replay = Replay::new(tables, 0, 1000., &env, &|_| unreachable!());
+    let mut ledger = Ledger::new(Saver {
+        saved: Default::default(),
+    });
+    let mut clock = HealthClock::default();
+    let mut cma = client(Fake::new(vec![
+        Err(Error::deadline()),
+        Ok(response(json(r#"{"status":"active"}"#))),
+    ]));
+    let open = |replay: &mut Replay<'_>| {
+        SandboxPool::new(replay, &config, &object([]), json("[]"), 0, 600.).unwrap()
+    };
+    let mut pool = open(&mut replay);
+    pool.health_with_budget(&mut replay, &mut cma, &mut ledger, &rows, Some(&mut clock))
+        .unwrap();
+    assert_eq!(clock.deferred, ["sbx_used"]);
+    assert_eq!(pool.runtime["entries"][0]["idle_since"], 1000.);
+    assert_eq!(pool.runtime["available"], json("[]"));
+    assert_eq!(pool.runtime["observed"], object([]));
+    replay.now = 1010.;
+    replay.clock_value = 1010.into();
+    pool.idle(&mut replay, &mut cma, &mut ledger, &rows)
+        .unwrap();
+    // The task finishes just after this last local observation.
+    let mut replay = Replay::new(replay.tables, 1, 1510., &env, &|_| unreachable!());
+    let mut pool = open(&mut replay);
+    assert_eq!(pool.runtime["entries"][0]["idle_since"], 1010);
+    pool.health_with_budget(&mut replay, &mut cma, &mut ledger, &[], Some(&mut clock))
+        .unwrap();
+    pool.idle(&mut replay, &mut cma, &mut ledger, &[]).unwrap();
+    assert_eq!(pool.runtime["entries"][0]["idle_since"], 1010);
+    assert_eq!(pool.runtime["available"], json(r#"["sbx_used"]"#));
+    assert_eq!(pool.runtime["failed"], json("[]"));
+    let calls = cma.transport.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.method == "GET" && c.timeout == Duration::from_secs(4))
     );
 }
 
@@ -1900,6 +1976,46 @@ fn health_sweep_resumes_accepted_agent_even_if_it_vanishes_from_inventory() {
 }
 
 #[test]
+fn retiring_after_refusal_uses_the_numbered_key_then_waits_for_completion() {
+    use outreach_core::tick_budget::PoolHealthWindow;
+    let mut cma = client(Fake::values(&[
+        r#"{"status":"retiring"}"#,
+        r#"{"items":[]}"#,
+        r#"{"items":[]}"#,
+        r#"{}"#,
+        r#"{"status":"retiring"}"#,
+        r#"{"items":[]}"#,
+        r#"{"items":[]}"#,
+    ]));
+    let empty = BTreeSet::new();
+    // A failed inventory read while retiring could also set the legacy
+    // requested flag. An old cleanup clock must not hide the refusal.
+    let mut previous = json(
+        r#"{"sandbox_delete_requested":true,"sandbox_delete_attempts":1,
+            "cleanup_started_at":100,"sandbox_delete_error":{"status":409}}"#,
+    );
+    for now in [90_000, 90_100] {
+        cma.begin_health(PoolHealthWindow::plan(0., 40.).unwrap());
+        previous = cma
+            .cleanup_sandbox(sweep(&previous, &empty, &empty, &now.into()))
+            .unwrap();
+        assert_eq!(cma.end_health().write_started, now == 90_000);
+        assert_eq!(previous["sandbox_delete_requested"], true);
+        assert_eq!(previous["sandbox_delete_started_at"], 90_000);
+        assert!(previous.get("operator_check").is_none());
+        assert!(previous.get("sandbox_delete_error").is_none());
+    }
+    let calls = cma.transport.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter_map(|c| c.key.as_deref())
+            .collect::<Vec<_>>(),
+        ["original-sandbox-delete-retry-1"]
+    );
+}
+
+#[test]
 fn health_lost_delete_is_reconciled_by_status_without_another_write() {
     use outreach_core::tick_budget::PoolHealthWindow;
     let mut cma = client(Fake::new(vec![
@@ -1911,6 +2027,9 @@ fn health_lost_delete_is_reconciled_by_status_without_another_write() {
             headers: BTreeMap::new(),
             body: br#"{"code":"sandbox_gone"}"#.to_vec(),
         }),
+        Ok(response(json(r#"{"status":"retiring"}"#))),
+        Ok(response(json(r#"{"items":[]}"#))),
+        Ok(response(json(r#"{"items":[]}"#))),
         Ok(response(json(r#"{"status":"retiring"}"#))),
         Ok(response(json(r#"{"items":[]}"#))),
         Ok(response(json(r#"{"items":[]}"#))),
@@ -1932,6 +2051,15 @@ fn health_lost_delete_is_reconciled_by_status_without_another_write() {
     let outcome = cma.end_health();
     assert!(!outcome.timed_out && !outcome.write_started);
     assert_eq!(reconciled["sandbox_retired"], false);
+    assert_eq!(reconciled["sandbox_delete_started_at"], 200);
+    assert!(reconciled.get("operator_check").is_none());
+    cma.begin_health(window);
+    let stuck = cma
+        .cleanup_sandbox(sweep(&reconciled, &empty, &empty, &86600.into()))
+        .unwrap();
+    assert!(!cma.end_health().write_started);
+    assert_eq!(stuck["operator_check"]["kind"], "cma-sandbox-cleanup");
+    assert_eq!(stuck["sandbox_retired"], false);
     let calls = cma.transport.calls.lock().unwrap();
     assert_eq!(calls.iter().filter(|r| r.method == "DELETE").count(), 1);
     assert_eq!(calls[3].key.as_deref(), Some("original-sandbox-delete"));

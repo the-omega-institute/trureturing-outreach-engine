@@ -30,19 +30,38 @@ pub struct PoolHealthWindow {
 impl PoolHealthWindow {
     pub const SLOW_SECONDS: f64 = 5.;
     const UNIT_SECONDS: f64 = 60.;
-    const CALL_SECONDS: f64 = 15.;
+    const DEFAULT_CALL_SECONDS: u64 = 15;
     const MIN_START_SECONDS: f64 = 0.5;
+
+    pub fn call_cap(config: &outreach_canon::Value) -> outreach_canon::Result<u64> {
+        match config.get("health_call_seconds") {
+            None => Ok(Self::DEFAULT_CALL_SECONDS),
+            Some(value) => value.as_u64().filter(|&n| n > 0).ok_or_else(|| {
+                outreach_canon::Error::new(
+                    "sandbox_pool.health_call_seconds must be a positive integer",
+                )
+            }),
+        }
+    }
+
+    pub fn plan(now: f64, limit: f64) -> Option<Self> {
+        Self::with_call_cap(now, limit, Self::DEFAULT_CALL_SECONDS)
+    }
 
     /// The caller already deducted later stage holds and the job save window.
     /// A new measurement can shorten this limit, never restart the unit.
-    pub fn plan(now: f64, limit: f64) -> Option<Self> {
-        if !now.is_finite() || !limit.is_finite() || limit - now < Self::MIN_START_SECONDS {
+    pub fn with_call_cap(now: f64, limit: f64, seconds: u64) -> Option<Self> {
+        if seconds == 0
+            || !now.is_finite()
+            || !limit.is_finite()
+            || limit - now < Self::MIN_START_SECONDS
+        {
             return None;
         }
         let deadline = limit.min(now + Self::UNIT_SECONDS);
         Some(Self {
             deadline,
-            call_seconds: Self::CALL_SECONDS.min(deadline - now),
+            call_seconds: (seconds as f64).min(deadline - now),
         })
     }
 
@@ -101,6 +120,27 @@ mod tests {
         for late in [359.51, 360., 460., f64::NAN] {
             assert!(plan(late).is_none());
         }
+    }
+
+    #[test]
+    fn configured_health_call_cap_is_positive_and_cannot_extend_a_unit() {
+        use crate::{Value, object};
+        let cap = |v| PoolHealthWindow::call_cap(&object([("health_call_seconds", v)]));
+        assert_eq!(PoolHealthWindow::call_cap(&object([])).unwrap(), 15);
+        assert_eq!(cap(7.into()).unwrap(), 7);
+        for value in [
+            Value::Null,
+            true.into(),
+            "4".into(),
+            0.into(),
+            (-1).into(),
+            outreach_canon::float(1.5).unwrap(),
+        ] {
+            assert!(cap(value).is_err());
+        }
+        let window = PoolHealthWindow::with_call_cap(10., 90., 120).unwrap();
+        assert_eq!(window.timeout(10.), 60.);
+        assert_eq!(window.timeout(69.), 1.);
     }
 
     #[test]

@@ -286,7 +286,7 @@ fn pool_timeout_survives_idle_and_is_requeued_in_the_final_save() {
         .args([
             "-c",
             r#"
-import sys,json
+import sys,json,hashlib
 from pathlib import Path
 from managed.tasks import Tasks
 root=Path(sys.argv[1]); config=json.loads((root/'config.json').read_text())
@@ -296,6 +296,7 @@ p=Tasks(root/'snapshot.sqlite3',clock=lambda:1999999900.0)
 p.db.execute('DELETE FROM tasks');p.db.execute('DELETE FROM task_events')
 ids=['sbx_first','sbx_due']
 for key,value in [('sandbox_pool',[dict(sandbox_id=i,state='active',agents_placed=0) for i in ids]),
+                  ('sandbox_pool_health_streaks',{hashlib.sha256(b'sbx_due').hexdigest():5}),
                   ('tick_deferred',{'units':{'pool-health':['sbx_due','sbx_stale']}})]:
     p.db.execute('INSERT OR REPLACE INTO pipeline_state VALUES(?,?)',(key,json.dumps(value)))
 p.close()
@@ -321,6 +322,12 @@ base=config['cma']['token_base_url'].rstrip('/')
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(
+        log.matches("pool-health-deferred 2 max_streak=6").count(),
+        1
+    );
+    assert!(!log.contains("sbx_"));
     let report = parse(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
     let reads: Vec<_> = report["reads"]
         .as_array()
@@ -336,6 +343,16 @@ base=config['cma']['token_base_url'].rstrip('/')
     assert_eq!(reads, ["sbx_due", "sbx_first"]);
     let changes = report["transitions"].as_array().unwrap();
     assert!(!changes.iter().any(|v| v["key"] == "[\"sandbox_pool\"]"));
+    for key in [
+        "sandbox_pool_health_streaks",
+        "sandbox_pool_operator_checks",
+    ] {
+        assert!(
+            changes
+                .iter()
+                .any(|v| v["stage"] == "advance" && v["key"] == format!("[\"{key}\"]"))
+        );
+    }
     let queue = changes
         .iter()
         .find(|v| v["stage"] == "final-save" && v["key"] == "[\"tick_deferred\"]")

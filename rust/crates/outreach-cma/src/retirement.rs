@@ -6,9 +6,14 @@ use crate::{
     transport::{Credentials, TimePort, Transport},
 };
 use outreach_canon::Value;
-use outreach_core::{array, cma::RetireIntent, object, s, sandbox_lifecycle::cleanup, truth};
+use outreach_core::{
+    array,
+    cma::RetireIntent,
+    object, s,
+    sandbox_lifecycle::cleanup::{self, WAIT_SECONDS},
+    truth,
+};
 use std::collections::{BTreeMap, BTreeSet};
-const WAIT: f64 = 86400.;
 pub(crate) struct Sweep<'a> {
     pub agent: Option<&'a str>,
     pub sandbox: &'a str,
@@ -78,7 +83,7 @@ fn observation(
     if truth(&result["deleted"]) {
         remove(&mut result, "operator_check");
     } else if now.as_f64().unwrap_or(0.) - result["cleanup_started_at"].as_f64().unwrap_or(0.)
-        >= WAIT
+        >= WAIT_SECONDS
     {
         result["operator_check"] = operator(
             s(&result["agent_id"]),
@@ -398,16 +403,18 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         } else {
             object([])
         };
-        if truth(&result["sandbox_delete_requested"])
-            && result.get("sandbox_delete_started_at").is_none()
-        {
+        // Older pool rows could mark a DELETE requested on a retiring GET
+        // followed by an inventory error. A recorded refusal takes precedence.
+        let requested =
+            truth(&result["sandbox_delete_requested"]) && !truth(&result["sandbox_delete_error"]);
+        if requested && result.get("sandbox_delete_started_at").is_none() {
             result["sandbox_delete_started_at"] =
                 result.get("cleanup_started_at").unwrap_or(i.now).clone();
         }
         let sandbox = match self.get(&format!("/api/v1/sandboxes/{}", i.sandbox)) {
             Ok(v) => v,
             Err(e) if e.kind == ProblemKind::Gone => {
-                if truth(&result["sandbox_delete_requested"]) {
+                if requested {
                     sandbox_gone(&mut result, i.sandbox);
                     return Ok(result);
                 }
@@ -669,7 +676,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             if i.sweep_owned
                 || i.now.as_f64().unwrap_or(0.)
                     - result["foreign_agents_since"].as_f64().unwrap_or(0.)
-                    >= WAIT
+                    >= WAIT_SECONDS
             {
                 result["operator_check"] = object([
                     ("kind", "cma-sandbox-cleanup".into()),
@@ -692,29 +699,26 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
         for k in ["reason", "foreign_agents", "foreign_agents_since"] {
             remove(&mut result, k);
         }
-        // At most one replay per invocation, with the original key. A stale
-        // active GET after admission is not completion. Bound observation and
-        // replay by Python's existing WAIT window, not the refusal budget.
-        if truth(&result["sandbox_delete_requested"])
-            && i.now.as_f64().unwrap_or(0.)
-                - result["sandbox_delete_started_at"].as_f64().unwrap_or(0.)
-                >= WAIT
+        // A retiring GET after a lost response starts the observation clock
+        // without claiming acceptance. A recorded refusal still needs its
+        // next numbered attempt, even when the GET says retiring.
+        let observing = sandbox["status"] == "retiring"
+            && (self.health.is_some() || requested)
+            && !truth(&result["sandbox_delete_error"]);
+        if observing && result.get("sandbox_delete_started_at").is_none() {
+            result["sandbox_delete_started_at"] = i.now.clone();
+        }
+        if (observing || requested)
+            && let Some(check) = cleanup::sandbox_wait_check(
+                i.sandbox,
+                &result["sandbox_delete_started_at"],
+                i.now.as_f64().unwrap_or_default(),
+            )
         {
-            result["operator_check"] = object([
-                ("kind", "cma-sandbox-cleanup".into()),
-                ("sandbox_id", i.sandbox.into()),
-                (
-                    "reason",
-                    "Sandbox cleanup is still pending after 24 hours of observation".into(),
-                ),
-            ]);
+            result["operator_check"] = check;
             return Ok(result);
         }
-        if sandbox["status"] == "retiring"
-            && (self.health.is_some()
-                || (truth(&result["sandbox_delete_requested"])
-                    && !truth(&result["sandbox_delete_error"])))
-        {
+        if observing {
             return Ok(result);
         }
         let attempts = result["sandbox_delete_attempts"].as_i64().unwrap_or(0);
@@ -752,6 +756,7 @@ impl<T: Transport, C: Credentials, P: TimePort> Cma<T, C, P> {
             }
             Err(e) if self.health.is_some() && e.kind == ProblemKind::Deadline => return Err(e),
             Err(e) if e.uncertain_write() => {
+                remove(&mut result, "sandbox_delete_error");
                 result["sandbox_delete_outcome"] = "uncertain".into();
                 result["sandbox_delete_requested"] = true.into();
                 result["sandbox_delete_key"] = key.into();

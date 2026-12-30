@@ -324,6 +324,286 @@
     "expected": false
   },
   {
+    "id": "quoted-list-link-single-break",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-list-link-blank-line",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-list-link-extra-text",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\nExtra.\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-link-unmarked",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nWhite iris\nBlue sage\nMap<https://example.invalid/map>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-list-link-removed-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\n* Blue sage\nMap",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-link-moved",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "White iris *\n* Blue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nWhite iris *\n* Blue sage\nMap<https://example.invalid/map>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-link-partial",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\nBlue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\nBlue sage\nMap<https://example.invalid/map>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-link-wrong-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\n* Blue sage\nMap<https://example.invalid/other>",
+      "text": "Reviewed.\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\n* Blue sage\nMap<https://example.invalid/other>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-link-ordered",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ol><li><p>White iris</p></li><li><p>Blue sage</p></li></ol><div><a href=\"https://example.invalid/map\">Map</a></div>"
+        }
+      },
+      "source_text": "* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\n* Blue sage\nMap<https://example.invalid/map>",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-item-boundaries",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul/><li>Outside</li><ul><li/>After empty item<li data=x/><p><a href=\"https://example.invalid/map\">Map</a></p><p>Details</p><ol><li>Step</li></ol></li><li>End</li></ul>"
+        }
+      },
+      "source_text": "Outside\nAfter empty item\n* Map<https://example.invalid/map>\nDetails\nStep\n* End"
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nOutside\nAfter empty item\n* Map<https://example.invalid/map>\nDetails\nStep\n* End",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\nMap\n\nDetails\n\nStep\nEnd",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\nMap<https://example.invalid/map>\n\nDetails\n\nStep\nEnd",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nOutside\nAfter empty item\n\n* Map<https://example.invalid/map>\n\nDetails\n\nStep\n* End"
+    ]
+  },
+  {
+    "id": "quoted-list-no-links",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li>White iris</li><li>Blue sage</li></ul>"
+        }
+      },
+      "source_text": "White iris\nBlue sage",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\n* Blue sage",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-list-no-links-partial",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li>White iris</li><li>Blue sage</li></ul>"
+        }
+      },
+      "source_text": "White iris\nBlue sage",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* White iris\nBlue sage",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-split-prefix",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><a href=\"https://example.invalid/seed\"></a><a href=\"https://example.invalid/iris\">https://example.invalid/iris</a></li></ul>"
+        }
+      },
+      "source_text": "https://example.invalid/iris",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* <https://example.invalid/seed> https://example.invalid/iris",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-list-split-moved-marker",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li><a href=\"https://example.invalid/seed\"></a><a href=\"https://example.invalid/iris\">https://example.invalid/iris</a></li></ul>"
+        }
+      },
+      "source_text": "https://example.invalid/iris",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n<https://example.invalid/seed> * https://example.invalid/iris",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
+    "id": "quoted-list-spacer-marker-prefix-order",
+    "op": "quote-suffixes",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>Guide</div><ul><li>&nbsp;<span>X</span></li><li>&nbsp;<a href=\"https://example.invalid/seed\"></a><a href=\"https://example.invalid/iris\">https://example.invalid/iris</a></li><li><a href=\"https://example.invalid/map\">Map</a></li></ul>"
+        }
+      },
+      "source_text": "Different plain alternative."
+    },
+    "expected": [
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic\n\nDifferent plain alternative.",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nGuide\nX\nhttps://example.invalid/iris\nMap",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nGuide\nX\nhttps://example.invalid/iris\nMap<https://example.invalid/map>",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \n\nGuide\n\nX\n\n<https://example.invalid/seed> https://example.invalid/iris\nMap<https://example.invalid/map>",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \nGuide\n* X\n* https://example.invalid/iris\n* Map<https://example.invalid/map>",
+      "\n\n________________________________\nFrom: \nSent: \nTo: \nSubject: Topic \n\nGuide\n\n* X\n\n* <https://example.invalid/seed> https://example.invalid/iris\n* Map<https://example.invalid/map>"
+    ]
+  },
+  {
+    "id": "quoted-list-split-missing-attached-target",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<div>Guide</div><ul><li>&nbsp;<span>X</span></li><li>&nbsp;<a href=\"https://example.invalid/seed\"></a><a href=\"https://example.invalid/iris\">https://example.invalid/iris</a></li><li><a href=\"https://example.invalid/map\">Map</a></li></ul>"
+        }
+      },
+      "source_text": "Guide\n* X\n* <https://example.invalid/seed> https://example.invalid/iris\n* Map",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\nGuide\n* X\n* <https://example.invalid/seed> https://example.invalid/iris\n* Map",
+      "expected": "Reviewed."
+    },
+    "expected": false
+  },
+  {
     "id": "quoted-attached",
     "op": "quote-match",
     "input": {
@@ -1050,11 +1330,28 @@
         "subject": "Topic",
         "body": {
           "contentType": "html",
-          "content": "<ul><li>Doc&lt;https://example.org&gt;</li></ul>"
+          "content": "<ul><li>Doc&lt;https://example.invalid/guide&gt;</li></ul>"
         }
       },
-      "source_text": "* Doc<https://example.org>",
-      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* Doc<https://example.org>",
+      "source_text": "* Doc<https://example.invalid/guide>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* Doc<https://example.invalid/guide>",
+      "expected": "Reviewed."
+    },
+    "expected": true
+  },
+  {
+    "id": "quoted-relative-altered-scheme",
+    "op": "quote-match",
+    "input": {
+      "source": {
+        "subject": "Topic",
+        "body": {
+          "contentType": "html",
+          "content": "<ul><li>Doc&lt;https://example.invalid/guide&gt;</li></ul>"
+        }
+      },
+      "source_text": "* Doc<https://example.invalid/other>",
+      "text": "Reviewed.\n\n________________________________\nFrom:\nSent:\nTo:\nSubject: Topic\n\n* Doc<https://example.invalid/other>",
       "expected": "Reviewed."
     },
     "expected": false

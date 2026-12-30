@@ -115,11 +115,49 @@ def extract():
          expected='Reviewed.' + suffix, html_letter=True)
 
     # Recompute the bounded, filtered fragment independently in each adapter.
-    def quoted(name, content, plain, observed, **settings):
+    def quoted(name, content, plain, observed, *, boundary='\n\n', **settings):
         source = {'subject': 'Topic', 'body': {'contentType': 'html', 'content': content}}
-        prefix = 'Reviewed.\n\n' + mail_html.QUOTE_SEPARATOR + '\nFrom:\nSent:\nTo:\nSubject: Topic\n\n'
+        prefix = 'Reviewed.' + boundary + mail_html.QUOTE_SEPARATOR + '\nFrom:\nSent:\nTo:\nSubject: Topic\n\n'
         case('quoted-' + name, 'quote-match', source=source, source_text=plain,
              text=prefix + observed, expected='Reviewed.', **settings)
+
+    items = ('<ul><li><p>White iris</p></li><li><p>Blue sage</p></li></ul>'
+             '<div><a href="https://example.invalid/map">Map</a></div>')
+    marked = '* White iris\n* Blue sage\nMap<https://example.invalid/map>'
+    quoted('list-link-single-break', items, marked, marked, boundary='\n')
+    quoted('list-link-blank-line', items, marked, marked)
+    quoted('list-link-extra-text', items, marked, marked, boundary='\nExtra.\n')
+    quoted('list-link-unmarked', items, marked, marked.replace('* ', ''))
+    quoted('list-link-removed-target', items, marked, marked.replace('<https://example.invalid/map>', ''))
+    for name, changed in [('moved', marked.replace('* White iris', 'White iris *')),
+                          ('partial', marked.replace('* Blue', 'Blue')),
+                          ('wrong-target', marked.replace('/map', '/other'))]:
+        quoted('list-link-' + name, items, changed, changed, boundary='\n')
+    quoted('list-link-ordered', items.replace('ul>', 'ol>'), marked, marked)
+    nested = ('<ul/><li>Outside</li><ul><li/>After empty item'
+              '<li data=x/><p><a href="https://example.invalid/map">Map</a></p><p>Details</p>'
+              '<ol><li>Step</li></ol></li><li>End</li></ul>')
+    case('quoted-list-item-boundaries', 'quote-suffixes',
+         source={'subject': 'Topic', 'body': {'contentType': 'html', 'content': nested}},
+         source_text='Outside\nAfter empty item\n* Map<https://example.invalid/map>\nDetails\nStep\n* End')
+
+    flowers = '<ul><li>White iris</li><li>Blue sage</li></ul>'
+    quoted('list-no-links', flowers, 'White iris\nBlue sage', '* White iris\n* Blue sage')
+    quoted('list-no-links-partial', flowers, 'White iris\nBlue sage', '* White iris\nBlue sage')
+    target = 'https://example.invalid/seed'
+    url = 'https://example.invalid/iris'
+    split = f'<a href="{target}"></a><a href="{url}">{url}</a>'
+    quoted('list-split-prefix', f'<ul><li>{split}</li></ul>', url, f'* <{target}> {url}')
+    quoted('list-split-moved-marker', f'<ul><li>{split}</li></ul>', url, f'<{target}> * {url}')
+    # Compare bytes too. Quote matching ignores the blank lines from standalone spacers.
+    spaced = ('<div>Guide</div><ul><li>&nbsp;<span>X</span></li>'
+              f'<li>&nbsp;{split}</li><li><a href="https://example.invalid/map">Map</a></li></ul>')
+    case('quoted-list-spacer-marker-prefix-order', 'quote-suffixes',
+         source={'subject': 'Topic', 'body': {'contentType': 'html', 'content': spaced}},
+         source_text='Different plain alternative.')
+    # A retained split prefix still requires the attached map target, even if the plain source omits it.
+    missing_map = f'Guide\n* X\n* <{target}> {url}\n* Map'
+    quoted('list-split-missing-attached-target', spaced, missing_map, missing_map)
 
     label = '<a href="HTTPS://example.invalid">Label</a><hr>Next.'
     for name, text in [('attached', 'Label<HTTPS://example.invalid>\n\n____\n\nNext.'),
@@ -197,7 +235,10 @@ def extract():
             ('file-altered', bare, 'Doc<file2> here'),
             ('file-unlinked', 'Doc here', 'Doc<file> here'),
             ('file-after-prose', 'vector&lt;int&gt; Doc here', 'vector<int> Doc<file> here'),
-            ('visible-scheme', '<ul><li>Doc&lt;https://example.org&gt;</li></ul>', '* Doc<https://example.org>')]:
+            ('visible-scheme', '<ul><li>Doc&lt;https://example.invalid/guide&gt;</li></ul>',
+             '* Doc<https://example.invalid/guide>'),
+            ('altered-scheme', '<ul><li>Doc&lt;https://example.invalid/guide&gt;</li></ul>',
+             '* Doc<https://example.invalid/other>')]:
         quoted('relative-' + name, content, text, text)
     for name, href in [
             ('root-path', '/papers/x.pdf'), ('path-query', 'docs/x.pdf?dl=1'),

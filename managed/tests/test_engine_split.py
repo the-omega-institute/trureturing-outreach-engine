@@ -100,17 +100,25 @@ class StagingTests(unittest.TestCase):
                     'For a Mathesis handoff, deliver the selected PASSed note bytes unchanged: '
                     'the PDF, every source-archive member, and metadata.json including its revision, '
                     'byte-identical to the reviewed artifacts.',
-                    'If the selected PASSed artifacts contain no source archive, package '
-                    'source-v<metadata revision>.zip from the PASSed note.tex and only the PASSed '
-                    'companion files it needs (check scripts, figures, bibliography), with note.tex '
-                    'at the archive root and companions at their required relative paths, each '
-                    'member byte-identical to its PASSed file.',
+                    'If the selected PASSed artifacts contain no ZIP source archive, package '
+                    'source-v<metadata revision>.zip from the PASSed main .tex source under its '
+                    'PASSed name and only the PASSed companion files it needs (check scripts, '
+                    'figures, bibliography), with the main .tex source at the archive root and '
+                    'companions at their required relative paths, each member byte-identical to '
+                    'its PASSed file; a PASSed source archive in another format is repacked into '
+                    'that ZIP member by member, byte for byte.',
                     'Use safe relative member paths without traversal, duplicates or symlinks, '
-                    'and exclude private correspondence, build state and runtime.py.',
-                    "The archive name must match metadata.json's revision; this repack is the "
-                    'only file you may add.',
-                    'Never edit, recompile, reword, add or remove a sentence, or raise the revision '
-                    'during the handoff.',
+                    'and exclude private correspondence, build state and runtime.py: no folder '
+                    'named .git, .lake, __pycache__, correspondence or mail, no file ending in '
+                    '.log, .aux, .bin, .npz, .pkl, .eml, .emlx or .mbox, and no file named '
+                    'outreach.json, outreach-polished.json, review-polished.json, body.txt, '
+                    'meta.json or .env.',
+                    "The archive name must match metadata.json's revision.",
+                    'This repack is the only file you may add to the PASSed note files: list it '
+                    'in handoff.json files with its SHA-256, return it as an artifact with the '
+                    'role source-archive, and still return handoff.json and the evidence report.',
+                    'Never edit or reword a file, add or remove a sentence, recompile the PDF, '
+                    'or raise the revision during the handoff.',
                     'If you believe any wording in the selected artifacts violates a rule, report '
                     'the exact file and lines in your report and still deliver the unchanged bytes; '
                     'any needed change must go back through short-note review.',

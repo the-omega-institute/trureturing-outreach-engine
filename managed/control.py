@@ -1604,26 +1604,27 @@ and the Lean formalization, and the note is deposited only after an independent 
 A note without Lean formalization uses the same sentence ending 'its Codex agents wrote the proof, and the note is deposited only after an independent review passes it.' Either form of this sentence is exempt from the process-wording prohibitions in this prompt. Submission manuscripts use only the locked AI statement above.
 For a Mathesis handoff, deliver the selected PASSed note bytes unchanged: the PDF, every
 source-archive member, and metadata.json including its revision, byte-identical to the reviewed
-artifacts. If the selected PASSed artifacts contain no source archive at all, package
+artifacts. If the selected PASSed artifacts contain no source archive, package
 source-v<metadata revision>.zip from the PASSed main .tex source under its PASSed name and only
 the PASSed companion files it needs (check scripts, figures, bibliography), with the main .tex
 source at the archive root and companions at their required relative paths, each member
-byte-identical to its PASSed file. If a PASSed source archive exists but is not a ZIP, do not
-repack it: name it in your report and hold the handoff for short-note review. Use safe relative
-member paths without traversal, backslashes, duplicates or symlinks, at most 30 MiB per file and
-64 MiB in total, and exclude private correspondence, build state and runtime.py: no path segment
-named .git, .lake, __pycache__, correspondence or mail, no file ending in .log, .aux, .bin, .npz,
-.pkl, .eml, .emlx or .mbox, and no file named outreach.json, outreach-polished.json,
-review-polished.json, body.txt, meta.json or .env, all compared case-insensitively. If a needed
-companion would break one of these rules, do not package it: name it in your report and hold the
-handoff for short-note review. The archive name must match metadata.json's revision. This repack
-is the only file you may add to the PASSed note files: return it as the single artifact with the
-role source-archive, list it and the PDF in handoff.json files with their SHA-256, return
-handoff.json with the role handoff, and still write the required evidence report. Never edit or
-reword a file, add or remove a sentence, recompile the PDF, or raise the revision during the
-handoff. If you believe any wording in the selected artifacts violates a rule, report the exact
-file and lines in your report and still deliver the unchanged bytes; any needed change must go
-back through short-note review.
+byte-identical to its PASSed file. If the PASSed source archive is not a ZIP, repack its members
+into source-v<metadata revision>.zip byte for byte, each under its original relative path. Use
+safe relative member paths without traversal, backslashes, duplicates or symlinks, keep the ZIP
+itself at most 30 MiB and its members at most 64 MiB uncompressed in total, and exclude private
+correspondence, build state and runtime.py: no path segment named .git, .lake, __pycache__,
+correspondence or mail, no file ending in .log, .aux, .bin, .npz, .pkl, .eml, .emlx or .mbox, and
+no file named outreach.json, outreach-polished.json, review-polished.json, body.txt, meta.json or
+.env, all compared case-insensitively. If a needed companion or archive member would break one of
+these rules, do not package it: name it in your report and hold the handoff for short-note review.
+The archive name must match metadata.json's revision. This repack is the only file you may add to
+the PASSed note files: return the new ZIP as the single artifact with the role source-archive and
+never the original non-ZIP archive, list it and the PDF in handoff.json files with their SHA-256,
+return handoff.json with the role handoff, and still write the required evidence report. Never
+edit or reword a file, add or remove a sentence, recompile the PDF, or raise the revision during
+the handoff. If you believe any wording in the selected artifacts violates a rule, report the
+exact file and lines in your report and still deliver the unchanged bytes; any needed change must
+go back through short-note review.
 Oracle reviews go through the NyxID oracle broker only: nyxid proxy request oracle
 api/v1/oracle/openai/v1/chat/completions --method POST --data @ask.json with
 {"model":"oracle/chrono-chatgpt-pro-pool","stream":true,"messages":[...]} (one question per

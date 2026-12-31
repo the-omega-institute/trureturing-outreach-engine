@@ -105,6 +105,94 @@ def sibling_inventory(tasks, task_id):
         return {'scope': 'unavailable', 'entries': [], 'omitted': 0}
 
 
+def note_bindings(tasks, task_id):
+    """Project ledger evidence only; native selection never populates caches."""
+    try:
+        inventory = _note_bindings(tasks, task_id)
+        require(isinstance(inventory, dict) and isinstance(inventory.get('scope'), str)
+                and isinstance(inventory.get('entries'), list)
+                and type(inventory.get('omitted')) is int and inventory['omitted'] >= 0
+                and len(inventory['entries']) <= 30
+                and all(isinstance(e, dict) and isinstance(e.get('task_id'), str)
+                        and isinstance(e.get('result_hash'), str) for e in inventory['entries']),
+                'Invalid note bindings')
+        canonical(inventory).encode()
+        return inventory
+    except INVENTORY_ERRORS:
+        print('note-bindings unavailable=1', file=sys.stderr, flush=True)
+        return {'scope': 'unavailable', 'entries': [], 'omitted': 0}
+
+
+def _note_bindings(tasks, task_id):
+    from .note_revisions import source_links
+
+    def fields(value, keys):
+        return {key: value[key] for key in keys if key in value} if isinstance(value, dict) else {}
+
+    task = tasks.db.execute('SELECT id,kind,owner FROM tasks WHERE id=?', (task_id,)).fetchone()
+    require(task is not None, 'Missing note bindings task')
+    rows = []
+    # Extract only the evidence needed by the port, not task history, prompts,
+    # artifact bodies, envelopes or correspondence from the control snapshot.
+    for item in tasks.db.execute("""
+            WITH evidence AS (
+                SELECT *, CASE WHEN json_type(data,'$.mathesis_delivery.collection_envelope') IS NOT NULL
+                          THEN data -> '$.mathesis_delivery.collection_envelope'
+                          ELSE data -> '$.mathesis_delivery.envelope' END AS envelope
+                FROM tasks WHERE owner=? AND kind IN ('shortnote','mathesis'))
+            SELECT id,kind,owner,state,revision,updated,request,
+                   data -> '$.result' AS result, data -> '$.review' AS review,
+                   data -> '$.publication_loop' AS publication,
+                   json_object(
+                       'phase', json_extract(data,'$.mathesis_delivery.phase'),
+                       'envelope', json_object(
+                           'result_hash', json_extract(envelope,'$.result_hash'),
+                           'metadata', json_object(
+                               'doi', json_extract(envelope,'$.metadata.doi'),
+                               'title', json_extract(envelope,'$.metadata.title'),
+                               'paper', json_object(
+                                   'doi', json_extract(envelope,'$.metadata.paper.doi'),
+                                   'title', json_extract(envelope,'$.metadata.paper.title')))),
+                       'collected_paper', json_object(
+                           'doi', json_extract(data,'$.mathesis_delivery.collected_paper.doi'),
+                           'title', json_extract(data,'$.mathesis_delivery.collected_paper.title')),
+                       'receipt', json_object('publication', json_object(
+                           'doi', json_extract(data,'$.mathesis_delivery.receipt.publication.doi'),
+                           'title', json_extract(data,'$.mathesis_delivery.receipt.publication.title')))) AS delivery
+            FROM evidence ORDER BY id""", (task['owner'],)):
+        request = json.loads(item['request'])
+        result = json.loads(item['result']) if item['result'] is not None else {}
+        review = json.loads(item['review']) if item['review'] is not None else {}
+        require(isinstance(result, dict) and isinstance(review, dict), 'Malformed note binding evidence')
+        row = {**{key: item[key] for key in ('id', 'kind', 'owner', 'state', 'revision', 'updated')},
+               'request': request, 'data': {'result': result}}
+        delivery = json.loads(item['delivery'])
+        envelope = delivery.get('envelope') or {}
+        metadata = envelope.get('metadata') or {}
+        rows.append({**{key: row[key] for key in ('id', 'kind', 'owner', 'state', 'revision', 'updated')},
+                     'request': {'workflow_hash': request['workflow_hash'],
+                                 'inputs': fields(request['inputs'], ('note_round',))},
+                     '_note_chain_projection': {'result_hash': digest(result)},
+                     'data': {'result': {**fields(result, ('outcome', 'headline')),
+                                         **({'formalization_gaps': None} if 'formalization_gaps' in result else {}),
+                                         **({'value_assessment': fields(result['value_assessment'], ('verdict',))}
+                                            if 'value_assessment' in result else {})},
+                              'review': {**fields(review, ('verdict', 'reviewer')),
+                                         'binding': fields(review.get('binding'), ('task_id', 'workflow_hash', 'result_hash'))}},
+                     'sources': [fields(link, ('task_id', 'result_hash')) for link in source_links(row)],
+                     'publication': fields(json.loads(item['publication']) if item['publication'] else {},
+                                           ('result_hash', 'doi', 'title')),
+                     'delivery': {'phase': delivery.get('phase'),
+                                  'envelope': {'result_hash': envelope.get('result_hash'),
+                                               'metadata': {**fields(metadata, ('doi', 'title')),
+                                                            'paper': fields(metadata.get('paper'), ('doi', 'title'))}},
+                                  'collected_paper': fields(delivery.get('collected_paper'), ('doi', 'title')),
+                                  'receipt': {'publication': fields((delivery.get('receipt') or {}).get('publication'),
+                                                                    ('doi', 'title'))}}})
+    return call_native({'schema': 'outreach.note-bindings.v1', 'task': dict(task), 'tasks': rows},
+                       program='outreach-creation-recovery', label='Note bindings')
+
+
 def _sibling_inventory(tasks, task_id):
     """Read ledger evidence only. Never populate the coverage cache during dispatch."""
     from .pipeline import note_coverage, replaceable_note

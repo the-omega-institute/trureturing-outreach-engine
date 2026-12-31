@@ -290,6 +290,9 @@ def prepare(row, ledger, config, mailbox=None, *, fresh_process_on_invalid_recor
     if row['kind'] == 'shortnote':
         from .source_notes import sibling_inventory
         data['sibling_inventory'] = sibling_inventory(ledger.tasks, row['id'])
+    if row['kind'] in {'reply', 'firstcontact', 'mathesis'}:
+        from .source_notes import note_bindings
+        data['note_bindings'] = note_bindings(ledger.tasks, row['id'])
     return row
 
 
@@ -638,7 +641,7 @@ def native_package(directory, action, **fields):
 
 def native_with_inputs(request, row, repo, launch, attempt):
     local = request['action'] == 'stage-local-inputs'
-    fields = ('thread_inputs', 'mailbox_history', 'sibling_inventory', 'prompt_offload')
+    fields = ('thread_inputs', 'mailbox_history', 'sibling_inventory', 'note_bindings', 'prompt_offload')
     request.update(release_repo=repo, release_inputs=[
         row['request']['inputs'], *(row['data'].get(key) for key in fields)])
     payload = canonical(request)

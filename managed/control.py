@@ -1772,11 +1772,13 @@ reports out of prior_work_check.
 ''' if row['kind']=='shortnote' and row['request']['inputs'].get('note_round')!='draft' else '')+('''If
 this result uses any Outreach short note in the letter or handoff, identify its
 exact reviewed version in top-level note_sources as a list of {task_id, result_hash}
-using only entries from the supplied note_bindings field for note_sources. Use only
-a completed note with an exact independent PASS and eligible final round. If a note
-the letter or handoff needs is absent from note_bindings, do not read any control
-snapshot or ledger asset; hold with a report that names the missing note. If the
-source cannot be verified, hold.
+using only eligible entries from the supplied note_bindings field, which includes
+this task's own pinned bindings. Use only a completed note with an exact independent
+PASS and eligible final round. Entries with a failure reason cannot be used. If a
+note the letter or handoff needs is absent from note_bindings, do not read any control
+snapshot or ledger asset; hold with a report that names the missing note. If
+note_bindings has scope unavailable, hold with a report that says the binding data
+was unavailable. If the source cannot be verified, hold.
 ''' if row['kind'] in {'firstcontact', 'reply', 'mathesis'} else '')+('''Execute exactly inputs.submission_round (missing = improve) from
 managed/submission/workflow.json, applying rounds_policy, quality_bar and the stages;
 stop at that round's deliverable. The evidence artifact must contain the per-round

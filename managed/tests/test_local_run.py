@@ -218,7 +218,7 @@ class LocalRunTests(unittest.TestCase):
         with patch('managed.affairs._live_mailbox') as adapter:
             prepared = local_run.prepare(row, self.ledger, {})
         self.assertEqual(prepared['data'].pop('note_bindings'),
-                         {'scope': 'same owner exact PASS', 'entries': [], 'omitted': 0})
+                         {'scope': 'pinned and correspondent exact PASS', 'entries': [], 'omitted': 0})
         self.assertEqual(prepared, row)
         adapter.assert_not_called()
 

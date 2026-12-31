@@ -100,23 +100,28 @@ class StagingTests(unittest.TestCase):
                     'For a Mathesis handoff, deliver the selected PASSed note bytes unchanged: '
                     'the PDF, every source-archive member, and metadata.json including its revision, '
                     'byte-identical to the reviewed artifacts.',
-                    'If the selected PASSed artifacts contain no ZIP source archive, package '
+                    'If the selected PASSed artifacts contain no source archive at all, package '
                     'source-v<metadata revision>.zip from the PASSed main .tex source under its '
                     'PASSed name and only the PASSed companion files it needs (check scripts, '
                     'figures, bibliography), with the main .tex source at the archive root and '
                     'companions at their required relative paths, each member byte-identical to '
-                    'its PASSed file; a PASSed source archive in another format is repacked into '
-                    'that ZIP member by member, byte for byte.',
-                    'Use safe relative member paths without traversal, duplicates or symlinks, '
-                    'and exclude private correspondence, build state and runtime.py: no folder '
-                    'named .git, .lake, __pycache__, correspondence or mail, no file ending in '
-                    '.log, .aux, .bin, .npz, .pkl, .eml, .emlx or .mbox, and no file named '
-                    'outreach.json, outreach-polished.json, review-polished.json, body.txt, '
-                    'meta.json or .env.',
+                    'its PASSed file.',
+                    'If a PASSed source archive exists but is not a ZIP, do not repack it: name it '
+                    'in your report and hold the handoff for short-note review.',
+                    'Use safe relative member paths without traversal, backslashes, duplicates or '
+                    'symlinks, at most 30 MiB per file and 64 MiB in total, and exclude private '
+                    'correspondence, build state and runtime.py: no path segment named .git, .lake, '
+                    '__pycache__, correspondence or mail, no file ending in .log, .aux, .bin, .npz, '
+                    '.pkl, .eml, .emlx or .mbox, and no file named outreach.json, '
+                    'outreach-polished.json, review-polished.json, body.txt, meta.json or .env, all '
+                    'compared case-insensitively.',
+                    'If a needed companion would break one of these rules, do not package it: name '
+                    'it in your report and hold the handoff for short-note review.',
                     "The archive name must match metadata.json's revision.",
-                    'This repack is the only file you may add to the PASSed note files: list it '
-                    'in handoff.json files with its SHA-256, return it as an artifact with the '
-                    'role source-archive, and still return handoff.json and the evidence report.',
+                    'This repack is the only file you may add to the PASSed note files: return it '
+                    'as the single artifact with the role source-archive, list it and the PDF in '
+                    'handoff.json files with their SHA-256, return handoff.json with the role '
+                    'handoff, and still write the required evidence report.',
                     'Never edit or reword a file, add or remove a sentence, recompile the PDF, '
                     'or raise the revision during the handoff.',
                     'If you believe any wording in the selected artifacts violates a rule, report '
@@ -124,6 +129,13 @@ class StagingTests(unittest.TestCase):
                     'any needed change must go back through short-note review.',
                 ):
                     self.assertIn(instruction, text)
+                for stale in (
+                    'repack is the only file you may add.',
+                    'from the PASSed note.tex',
+                    'in another format is repacked',
+                    'Never edit, recompile, reword',
+                ):
+                    self.assertNotIn(stale, text)
 
     def test_prompt_uses_staged_runtime_for_linux_and_macos_pdf_builds(self):
         for kind in control.KINDS - {'daily'}:

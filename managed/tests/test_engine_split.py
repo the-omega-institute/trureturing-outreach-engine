@@ -100,6 +100,15 @@ class StagingTests(unittest.TestCase):
                     'For a Mathesis handoff, deliver the selected PASSed note bytes unchanged: '
                     'the PDF, every source-archive member, and metadata.json including its revision, '
                     'byte-identical to the reviewed artifacts.',
+                    'If the selected PASSed artifacts contain no source archive, package '
+                    'source-v<metadata revision>.zip from the PASSed note.tex and only the PASSed '
+                    'companion files it needs (check scripts, figures, bibliography), with note.tex '
+                    'at the archive root and companions at their required relative paths, each '
+                    'member byte-identical to its PASSed file.',
+                    'Use safe relative member paths without traversal, duplicates or symlinks, '
+                    'and exclude private correspondence, build state and runtime.py.',
+                    "The archive name must match metadata.json's revision; this repack is the "
+                    'only file you may add.',
                     'Never edit, recompile, reword, add or remove a sentence, or raise the revision '
                     'during the handoff.',
                     'If you believe any wording in the selected artifacts violates a rule, report '

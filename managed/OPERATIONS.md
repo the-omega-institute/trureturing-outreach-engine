@@ -1412,8 +1412,73 @@ validator used during artifact preservation. This check precedes uploads, so
 a metadata error cannot leave other selected files occupying immutable Release
 names.
 
+For completed non-draft short notes, the pinned workflow controls the closing
+provenance sentence and the pronoun check independently. When the pin allows
+two versions, a task artifact ending in `.lean` or nonempty
+`formal_declarations` in the note metadata requires the Lean version.
+Otherwise either version passes and the reviewer checks the claim. A citation,
+link or mention of Lean in prose cannot choose the wording.
+
+The pronoun check reads each item in
+`short_note.uplift_round.required_repairs` and
+`short_note.reader_acceptance.checklist` separately. It recognizes the
+following instructions regardless of capitalization.
+
+- “No gendered pronouns”, “Gendered pronouns are not allowed” and
+  “Gendered pronouns are forbidden”. The modifier “third-person” is optional.
+- “Avoid gendered pronouns”, “Avoid he or she” and “Avoid writing he or she”.
+- “Never”, “do not”, “don't” or “must not” followed by “use”, “write”,
+  “call” or “refer”. Examples include “You must not use he or she” and
+  “Never refer to an author with a gendered pronoun”.
+- “Use surnames, not he or she” and “Use surnames rather than he or she”.
+
+An explicit list must name at least two distinct forms from `he`, `him`,
+`his`, `she`, `her` and `hers`. The check keeps examples after `e.g.` and
+`i.e.` in the same sentence. “Do not contact the author until he or she
+replies” and “Do not reproduce the passage where he thanks his advisor”
+leave the check off.
+
+`repair.rs` also leaves the check off for a prohibition naming only one
+pronoun (“Never call a cited author he.”), a list interrupted by other words
+(“Avoid he for one author and she for another.”), or a bare list without a
+prohibition verb (“He, she, his, her.”).
+
+The scanner flags sentence openings such as “His Theorem 3” and “He,
+however, …” even after a formula ending in `.`, `!` or `?`. It treats “He
+and Littlewood” like “She and Wang” because either can name two authors.
+A reviewer must catch a pronoun in that position. The scanner also treats
+“He et al.”, “She et al.” and “Her et al.” as author names with or without
+the period.
+
+The scanner reports the opening word in “Her proved …” and “He proved the
+bound in [3].” as a pronoun. Neither example places a citation next to the
+name. Reviewers must check whether the word is the Hmong surname Her or
+the surname He.
+
+The scanner skips pronouns in `tabular` cells and in small caps such as
+`\textsc{his}`. A stray opening TeX double quote (``` `` ```) can hide
+prose through the next closing `''`. Provenance matching reads small caps
+and accepts a trailing `\label{...}` after the closing sentence.
+
+When either check applies, the coordinator checks selected TeX and metadata
+before uploading any new files, then checks the verified Release bytes. A
+resumed collection reuses existing immutable files by checksum. If an earlier
+run already uploaded a file that needs a correction, rebuild it under a new
+versioned name and update the references, manifest and hashes together.
+
+The coordinator combines these findings in one request to the original
+Agent. They share the existing two result repairs with other validation
+errors. A third failure leaves the task held for the operator without
+spending a review revision. If a shallow checkout lacks the pinned workflow,
+the full set of scoped workflow inputs must match the request digest. A
+mismatch, invalid clause instruction or incompatible helper needs operator
+attention. Collection keeps the completed response and spends no repair turn.
+
 A preserve-stage `InvalidPackage` failure includes a package repair paragraph
-in the next attempt's prompt for the same revision. It directs Codex to reuse
+in the next attempt's prompt for the same revision. For manuscript findings
+the runner reconstructs the instructions from the pin and takes excerpts
+only from selected files whose sizes and checksums match the prior result.
+For structural errors the paragraph directs Codex to reuse
 the completed deliverables, repair the package, use exactly the fields in
 `scripts/short_notes/metadata.example.json`, and put additional information in
 `evidence.md`. The remote runner cleans up its session after transferring

@@ -2239,10 +2239,34 @@ def artifact_key(releases,a):
 
 def presentation_native(result, **args):
     from .note_chain import call_native
-    return call_native({'schema': 'outreach.shortnote-presentation.v1',
-                        'result': {k: result[k] for k in ('outcome', 'report', 'artifacts')}, **args},
-                       program='outreach-creation-recovery', label='Short-note presentation',
-                       input_bound=224 * 1024 * 1024)
+    response = call_native({'schema': 'outreach.shortnote-presentation.v1',
+                            'result': {k: result[k] for k in ('outcome', 'report', 'artifacts')}, **args},
+                           program='outreach-creation-recovery', label='Short-note presentation',
+                           input_bound=224 * 1024 * 1024)
+    if 'workflow' in args and isinstance(response, dict) and set(response) == {'policy_error'}:
+        raise RuntimeError(response['policy_error'])
+    return response
+
+
+def shortnote_workflow(request):
+    """Use this request's pinned research policy, including the data overlay."""
+    path = 'research/workflow.json'
+    try:
+        raw = workflow_text(path, request['source_revision'], request.get('policy_revision'))
+    except (FileNotFoundError, ValueError):
+        # A shallow checkout can still prove the exact workflow by digest.
+        try:
+            files = workflow_inputs('shortnote')
+            if digest(files) != request['workflow_hash']:
+                raise RuntimeError('Pinned short-note workflow unavailable')
+            raw = files[path]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise RuntimeError('Pinned short-note workflow unavailable') from None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as error:
+        # A policy read failure is not an agent-correctable package defect.
+        raise RuntimeError('Invalid pinned short-note workflow') from error
 
 
 def collected_state(data, presentation, tasks, row):
@@ -2287,7 +2311,7 @@ def read_release_artifact(releases, artifact, directory):
 
 
 def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=None,checkpoint=None,
-                     tick=None,unit_deadline=None,shortnote=False,presentation=None):
+                     tick=None,unit_deadline=None,shortnote=False,presentation=None,request=None):
     from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
     reference=packet_artifact(result)
     import threading
@@ -2306,8 +2330,33 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
 
     from .publication import uses_legacy_metadata, reviewed_json, reviewed_metadata
     check_metadata=shortnote and result['outcome']=='completed' and uses_legacy_metadata(result)
-    selected = (presentation_native(result) if presentation is not None and shortnote
-                and result['outcome']=='completed' else {})
+    selected, repair_inputs, staged = {}, set(), {}
+    if shortnote and result['outcome']=='completed':
+        if request is not None and request['inputs'].get('note_round') != 'draft':
+            policy = shortnote_workflow(request)
+            plan = presentation_native(result, workflow=policy)
+            # The older helper returned just the files. A GateError or a
+            # missing key here would charge the Agent a repair attempt.
+            if (not isinstance(plan, dict) or set(plan) != {'files', 'provenance'}
+                    or not isinstance(plan['files'], dict) or not isinstance(plan['provenance'], list)
+                    or not all(isinstance(n, str) and n in plan['files'] for n in plan['provenance'])):
+                raise RuntimeError('Invalid short-note repair plan. Rebuild outreach-creation-recovery.')
+            repair_inputs = set(plan['provenance'])
+            selected = plan['files'] if presentation is not None else dict.fromkeys(repair_inputs)
+        elif presentation is not None:
+            selected = presentation_native(result)
+
+    def check_note():
+        from .publication import InvalidPackage
+        files = {name: selected[name] for name in repair_inputs}
+        decision = presentation_native(result, workflow=policy, files=files)
+        if (not isinstance(decision, dict) or set(decision) != {'repair'}
+                or decision['repair'] is not None and not isinstance(decision['repair'], str)):
+            raise RuntimeError('Invalid short-note repair response. Rebuild outreach-creation-recovery.')
+        error = decision['repair']
+        if error is not None:
+            raise InvalidPackage(error)
+
     def validate_metadata(a,raw):
         if check_metadata and a['name']=='metadata.json':
             reviewed_metadata(reviewed_json(raw))
@@ -2320,27 +2369,34 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
             key,status=observations.get()
             progress[key]=status;changed=True
         if checkpoint and (changed or tick):checkpoint()
-    def preserve(a):
-        if not capped:return collect(a)
+    def preserve(a, *, preview=False):
+        if not capped:return collect(a, preview)
         try:
             with artifact_io_budget(tick.clock,unit_deadline):
-                return collect(a)
+                return collect(a, preview)
         except (TimeoutError, subprocess.TimeoutExpired, URLError):
             if within_unit():raise
             return deferred
 
-    def collect(a):
+    def needs_upload(a, key):
+        return 'agent_path' in a and progress.get(key) not in {'preserved','verified'}
+
+    def collect(a, preview):
         if not can_start():return deferred
         key=artifact_key(releases,a)
-        status=progress.get(key)
         with tempfile.TemporaryDirectory(prefix='artifact-',dir=folder) as temp:
             dest=Path(temp);path=dest/a['name']
-            if 'agent_path' in a and status not in {'preserved','verified'}:
+            if needs_upload(a, key):
                 require(cma is not None and bool(agent_id),'Agent file delivery needs its original Agent')
-                raw=read_agent_artifact(cma,agent_id,a,lock,can_start)
+                raw=staged.get(a['name'])
+                if raw is None:
+                    raw=read_agent_artifact(cma,agent_id,a,lock,can_start)
                 if raw is None or not within_unit():return deferred
                 # Invalid bytes must never occupy an immutable Release name.
                 validate_metadata(a,raw)
+                if preview:
+                    staged[a['name']]=raw
+                    return raw.decode('utf-8', errors='replace')
                 path.write_bytes(raw)
                 releases.preserve_task(path,a['release_tag'])
                 observations.put((key,'preserved'))
@@ -2356,9 +2412,25 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
                 return json.loads(path.read_text(encoding='utf-8'))
         return None
     artifacts=result['artifacts']
-    remaining=[a for a in artifacts if a is reference or a['name'] in selected or
-               (check_metadata and a['name']=='metadata.json') or
-               progress.get(artifact_key(releases,a))!='verified']
+    # A bad manuscript must leave even the PDF name free for correction.
+    # Keep new source bytes in memory until the check passes. Existing files
+    # come from the same verified Release readback as a resumed collection.
+    preview = repair_inputs if repair_inputs and any(needs_upload(a, artifact_key(releases,a))
+                                                      for a in artifacts) else set()
+    if preview:
+        for a in artifacts:
+            name=a['name']
+            if name not in preview:continue
+            try:
+                value=preserve(a, preview=True)
+            finally:
+                flush()
+            if value is deferred:return False
+            selected[name]=value
+        check_note()
+    remaining=[a for a in artifacts if (a['name'] not in preview or a['name'] in staged) and
+               (a is reference or a['name'] in selected or (check_metadata and a['name']=='metadata.json')
+                or progress.get(artifact_key(releases,a))!='verified')]
     if tick and reference is not None:
         # Read the packet on the final pass so its parsed contents stay local.
         remaining=[a for a in remaining if a is not reference]+[reference]
@@ -2387,6 +2459,8 @@ def verify_artifacts(result,releases,folder,cma=None,agent_id=None,*,progress=No
                 if a is reference:packet=value
             if deferred_batch:return False
             offset+=len(batch)
+    if repair_inputs and (not preview or staged):
+        check_note()  # Compare the exact bytes the reviewer will download.
     # Review binds portable Release identities; runtime paths are no longer needed.
     for a in artifacts:a.pop('agent_path',None)
     if reference is not None:
@@ -4987,7 +5061,7 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             complete=verify_artifacts(result,ledger.releases,folder,cma,data['agent_id'],
                                 progress=progress,checkpoint=checkpoint_artifacts,tick=tick,
                                 unit_deadline=result_started+unit_seconds if tick else None,
-                                shortnote=row['kind']=='shortnote',presentation=presentation)
+                                shortnote=row['kind']=='shortnote',presentation=presentation,request=row['request'])
                             if not complete:
                                 if tick.clock()>=tick.limit():
                                     tick.allow('advance',row['id'])

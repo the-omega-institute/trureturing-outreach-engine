@@ -617,6 +617,10 @@ pub fn run<T: ReadTransport + Send>(
             .map_err(|_| outreach_canon::Error::new("Reviewed resource unavailable"))
     };
     let mut replay = Replay::new(tables, options.generation, options.now, env, &resource);
+    let research = |request: &Value| {
+        crate::policy::shortnote_workflow(&options.root, &options.engine, request)
+    };
+    replay.shortnote_workflow = Some(&research);
     let note_release = |tag: &str| {
         outreach_live::github::ReleaseStore::release(&mut *resource_store.borrow_mut(), tag)
             .map_err(|_| outreach_canon::Error::new("Short-note release inventory is unavailable"))

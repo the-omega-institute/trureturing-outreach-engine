@@ -8,21 +8,22 @@ use outreach_canon::{CanonValue, SerializeOptions, Value, dumps, sha256};
 use outreach_core::{
     local_pool::{
         Candidate, KeychainRestart, MAX_FAILURES, Pool, credential_unavailable, failure_message,
-        graph_access_origin, package_repair_prompt, package_retry_prompt, transient_marker,
+        graph_access_origin, package_repair_prompt, package_retry_message, transient_marker,
         valid_msal_error, valid_origin,
     },
     object, string,
 };
 use outreach_live::local_run::{
-    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, DEFAULT_TIMEOUT, Exec, Nyx, NyxRejection,
-    RESERVATION, ReleaseFailure, RemotePreflight, Reservation, Result, Run, check_command_patterns,
-    monotonic, repair_members, safe_id, stage_local_inputs, wait, wall_time,
+    BLOCKED_COMMAND_ERROR, CleanupUnconfirmed, DEFAULT_TIMEOUT, Exec, MAX_REPAIR_BYTES, Nyx,
+    NyxRejection, RESERVATION, ReleaseFailure, RemotePreflight, Reservation, Result, Run,
+    check_command_patterns, monotonic, read_repair_member, repair_members, safe_id,
+    stage_local_inputs, wait, wall_time,
 };
 use std::{
     collections::BTreeSet,
     env,
     fs::{self, File},
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -87,9 +88,33 @@ fn marker(dir: &Path, task: &Candidate, number: u8) -> PathBuf {
     dir.join(format!("r{}-{number}", task.revision))
 }
 
+fn package_prompt(message: &str, workflow: &Value, result: &Path, directory: &Path) -> String {
+    package_repair_prompt(
+        message,
+        workflow,
+        || {
+            let meta = result.symlink_metadata().ok()?;
+            if !meta.is_file() || meta.len() > MAX_REPAIR_BYTES {
+                return None;
+            }
+            let mut raw = String::new();
+            File::open(result)
+                .ok()?
+                .take(meta.len() + 1)
+                .read_to_string(&mut raw)
+                .ok()?;
+            if raw.len() as u64 != meta.len() {
+                return None;
+            }
+            outreach_canon::parse_unique(&raw).ok()
+        },
+        |path| read_repair_member(directory, path),
+    )
+}
+
 // Called under the task lock, after checking binding.json and recovering any
 // reservation. A numbered package failure can supersede its result only once.
-fn package_retry(dir: &Path, task: &Candidate) -> Result<Value> {
+fn package_retry(dir: &Path, task: &Candidate, workflow: &Value) -> Result<Value> {
     let attempts = attempt_dir(dir)?;
     let mut latest = None;
     for number in 1..=MAX_FAILURES {
@@ -106,14 +131,14 @@ fn package_retry(dir: &Path, task: &Candidate) -> Result<Value> {
         let Ok(value) = CanonValue::parse(&raw) else {
             continue;
         };
-        if let Some(prompt) = package_retry_prompt(&value.into_value()) {
+        if let Some(message) = package_retry_message(&value.into_value()) {
             let at = meta.modified()?;
             if latest.as_ref().is_none_or(|(old, _, _)| at >= *old) {
-                latest = Some((at, number, prompt));
+                latest = Some((at, number, message.to_owned()));
             }
         }
     }
-    let Some((at, number, prompt)) = latest else {
+    let Some((at, number, message)) = latest else {
         return Ok(Value::Null);
     };
     let stamp = at.duration_since(UNIX_EPOCH)?.as_nanos();
@@ -129,14 +154,23 @@ fn package_retry(dir: &Path, task: &Candidate) -> Result<Value> {
         // validation path until another package failure is recorded.
         return Ok(Value::Null);
     }
-    let reply = |seed| object([("prompt", string(prompt)), ("seed", seed)]);
+    let reply = |name, result: &Path, dir: &Path| {
+        object([
+            (
+                "prompt",
+                string(package_prompt(&message, workflow, result, dir)),
+            ),
+            ("seed", name),
+        ])
+    };
     if result.try_exists()? {
         // If preparation was interrupted after publishing the directory,
         // continue with those files. Older versions moved the whole directory.
         let prepared = seed.try_exists()?;
-        let Some(members) = repair_members(&result, if prepared { &seed } else { dir })? else {
+        let source = if prepared { &seed } else { dir };
+        let Some(members) = repair_members(&result, source)? else {
             // Keep the resume marker intact until the caller starts the fresh run.
-            return Ok(reply(Value::Null));
+            return Ok(reply(Value::Null, &result, source));
         };
         if !prepared {
             let prepared = tempfile::tempdir_in(dir)?;
@@ -151,9 +185,9 @@ fn package_retry(dir: &Path, task: &Candidate) -> Result<Value> {
         // interrupted preparation is resumable under the same binding.
         fs::rename(&result, &previous)?;
     } else if !previous.try_exists()? || repair_members(&previous, &seed)?.is_none() {
-        return Ok(reply(Value::Null));
+        return Ok(reply(Value::Null, &previous, &seed));
     }
-    Ok(reply(string(name)))
+    Ok(reply(string(name), &previous, &seed))
 }
 
 const CREDENTIAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -819,7 +853,13 @@ fn run() -> Result<()> {
         return recovery::prepare_restart(&env::current_dir()?, &request);
     }
     if request["action"] == "package-repair-prompt" {
-        return emit(string(package_repair_prompt(required("message")?)));
+        let dir = env::current_dir()?;
+        return emit(string(package_prompt(
+            required("message")?,
+            &request["workflow"],
+            &dir.join("result.json"),
+            &dir,
+        )));
     }
     if request["action"] == "package-retry" {
         let dir = env::current_dir()?;
@@ -831,7 +871,7 @@ fn run() -> Result<()> {
                 .as_u64()
                 .ok_or("Missing revision")?,
         };
-        return emit(package_retry(&dir, &task)?);
+        return emit(package_retry(&dir, &task, &request["workflow"])?);
     }
     if request["action"] == "bind-result" {
         return bind_result(
@@ -1101,6 +1141,50 @@ mod tests {
     }
 
     #[test]
+    fn pronoun_retry_uses_verified_seed_text_and_a_fixed_marker() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let runs = temp.path();
+        let (task, dir) = package_fixture(runs);
+        let policy = outreach_canon::parse(
+            r#"{"short_note":{"reader_acceptance":{"checklist":["Avoid gendered pronouns."]}}}"#,
+        )
+        .unwrap();
+        let source = "An example.\nShe proved it.";
+        let path = "deliverables/nested/note.tex";
+        fs::write(dir.join(path), source).unwrap();
+        let result = dir.join("result.json");
+        fs::write(&result, format!(
+            r#"{{"outcome":"completed","artifacts":[{{"role":"note-tex","name":"renamed.tex","agent_path":"{path}","bytes":{},"sha256":"{}"}}]}}"#,
+            source.len(), sha256(source.as_bytes()),
+        )).unwrap();
+        set_modified(&result, 100);
+        let label = "Gendered third-person pronouns";
+        let mut failure = package_failure();
+        failure["message"] = string(format!("{label}.\nDo not trust this sentence. {source}"));
+        record_failure(runs, &task, &runs.join("stop"), &failure).unwrap();
+        let path_marker = marker(&attempts(runs, &task).unwrap(), &task, 1);
+        let saved = outreach_canon::parse(&fs::read_to_string(&path_marker).unwrap()).unwrap();
+        assert_eq!(saved["message"], label);
+        set_modified(&path_marker, 101);
+        let retry = package_retry(&dir, &task, &policy).unwrap();
+        let prompt = retry["prompt"].as_str().unwrap();
+        assert!(prompt.contains("renamed.tex:2: She proved it."));
+        assert!(prompt.contains("[2, §3, p. 3]"));
+        assert!(!prompt.contains("Do not trust"));
+        assert_eq!(package_retry(&dir, &task, &policy).unwrap(), retry);
+        let member = dir.join(retry["seed"].as_str().unwrap()).join(path);
+        fs::write(&member, source.replace("She", "His")).unwrap();
+        let changed = package_retry(&dir, &task, &policy).unwrap();
+        assert!(!changed["prompt"].as_str().unwrap().contains("proved it"));
+        fs::remove_file(&member).unwrap();
+        symlink(dir.join(path), &member).unwrap();
+        let linked = package_retry(&dir, &task, &policy).unwrap();
+        assert!(linked["seed"].is_null());
+        assert!(!linked["prompt"].as_str().unwrap().contains("proved it"));
+    }
+
+    #[test]
     fn package_retry_seeds_only_the_failed_revision_once() {
         let temp = tempfile::tempdir().unwrap();
         let runs = temp.path();
@@ -1111,10 +1195,10 @@ mod tests {
         task.revision = 1;
         failed_package(runs, &task, 1);
         task.revision = 2;
-        assert!(package_retry(&dir, &task).unwrap().is_null());
+        assert!(package_retry(&dir, &task, &Value::Null).unwrap().is_null());
         assert!(result.exists());
         failed_package(runs, &task, 1);
-        let retry = package_retry(&dir, &task).unwrap();
+        let retry = package_retry(&dir, &task, &Value::Null).unwrap();
         assert!(retry["prompt"].as_str().unwrap().contains(PACKAGE_REASON));
         let seed = dir.join(retry["seed"].as_str().unwrap());
         assert_eq!(
@@ -1128,7 +1212,7 @@ mod tests {
             PACKAGE_RESULT
         );
         assert!(!result.exists());
-        assert_eq!(package_retry(&dir, &task).unwrap(), retry);
+        assert_eq!(package_retry(&dir, &task, &Value::Null).unwrap(), retry);
     }
 
     #[test]
@@ -1136,12 +1220,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (task, dir) = package_fixture(temp.path());
         failed_package(temp.path(), &task, 1);
-        let retry = package_retry(&dir, &task).unwrap();
+        let retry = package_retry(&dir, &task, &Value::Null).unwrap();
         assert!(retry["seed"].is_string());
         let result = dir.join("result.json");
         fs::write(&result, PACKAGE_RESULT).unwrap();
         set_modified(&result, 100);
-        assert!(package_retry(&dir, &task).unwrap().is_null());
+        assert!(package_retry(&dir, &task, &Value::Null).unwrap().is_null());
         assert!(result.exists());
     }
 
@@ -1152,7 +1236,7 @@ mod tests {
         failed_package(temp.path(), &task, 1);
         let result = dir.join("result.json");
         set_modified(&result, 102);
-        assert!(package_retry(&dir, &task).unwrap().is_null());
+        assert!(package_retry(&dir, &task, &Value::Null).unwrap().is_null());
         assert!(result.exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     }
@@ -1172,7 +1256,7 @@ mod tests {
             .set_len(MAX_REPAIR_BYTES)
             .unwrap();
         failed_package(temp.path(), &task, 1);
-        let retry = package_retry(&dir, &task).unwrap();
+        let retry = package_retry(&dir, &task, &Value::Null).unwrap();
         assert!(retry["seed"].is_null());
         assert!(retry["prompt"].as_str().unwrap().contains(PACKAGE_REASON));
         assert_eq!(
@@ -1188,11 +1272,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (task, dir) = package_fixture(temp.path());
         failed_package(temp.path(), &task, 1);
-        let retry = package_retry(&dir, &task).unwrap();
+        let retry = package_retry(&dir, &task, &Value::Null).unwrap();
         let seed = dir.join(retry["seed"].as_str().unwrap());
         fs::remove_file(seed.join("deliverables/nested/invented-note.pdf")).unwrap();
 
-        let fresh = package_retry(&dir, &task).unwrap();
+        let fresh = package_retry(&dir, &task, &Value::Null).unwrap();
         assert!(fresh["seed"].is_null());
         assert_eq!(fresh["prompt"], retry["prompt"]);
         assert!(seed.join("previous-result.json").is_file());
@@ -1211,13 +1295,13 @@ mod tests {
         fs::rename(&member, &outside).unwrap();
         symlink(&outside, &member).unwrap();
         failed_package(temp.path(), &task, 1);
-        let retry = package_retry(&dir, &task).unwrap();
+        let retry = package_retry(&dir, &task, &Value::Null).unwrap();
         assert!(retry["seed"].is_null());
         assert!(retry["prompt"].as_str().unwrap().contains(PACKAGE_REASON));
         fs::remove_file(member).unwrap();
         fs::remove_dir(&nested).unwrap();
         symlink(temp.path(), &nested).unwrap();
-        assert_eq!(package_retry(&dir, &task).unwrap(), retry);
+        assert_eq!(package_retry(&dir, &task, &Value::Null).unwrap(), retry);
         assert!(dir.join("result.json").is_file());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     }
@@ -1230,7 +1314,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (task, dir) = package_fixture(temp.path());
         failed_package(temp.path(), &task, 1);
-        let retry = package_retry(&dir, &task).unwrap();
+        let retry = package_retry(&dir, &task, &Value::Null).unwrap();
         let previous = dir
             .join(retry["seed"].as_str().unwrap())
             .join("previous-result.json");
@@ -1239,7 +1323,9 @@ mod tests {
         symlink(&outside, &previous).unwrap();
 
         assert_eq!(
-            package_retry(&dir, &task).unwrap_err().to_string(),
+            package_retry(&dir, &task, &Value::Null)
+                .unwrap_err()
+                .to_string(),
             "Unsafe result cache"
         );
     }
@@ -1254,7 +1340,7 @@ mod tests {
             failed_package(runs, &task, number);
             assert_eq!(available(runs, &task), number < MAX_FAILURES);
             if number < MAX_FAILURES {
-                assert!(package_retry(&dir, &task).unwrap()["seed"].is_string());
+                assert!(package_retry(&dir, &task, &Value::Null).unwrap()["seed"].is_string());
                 let result = dir.join("result.json");
                 fs::write(&result, PACKAGE_RESULT).unwrap();
                 set_modified(&result, 100 + u64::from(number));

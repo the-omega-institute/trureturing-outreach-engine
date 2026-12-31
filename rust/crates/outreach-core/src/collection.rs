@@ -303,6 +303,41 @@ fn metadata(result: &Value, shortnote: bool, a: &Value, raw: &[u8]) -> StageResu
     }
     Ok(())
 }
+
+fn read_agent_artifact(
+    agents: &mut impl Agents,
+    agent: &str,
+    a: &Value,
+) -> StageResult<Option<Vec<u8>>> {
+    require(
+        !agent.is_empty(),
+        "Agent file delivery needs its original Agent",
+    )?;
+    let descriptor = Artifact {
+        path: s(&a["agent_path"]).into(),
+        bytes: a["bytes"].as_u64().unwrap_or(0),
+        sha256: s(&a["sha256"]).into(),
+    };
+    match agents.artifacts(agent, &[descriptor]) {
+        Ok(mut v) if v.len() == 1 => Ok(v.pop()),
+        Ok(_) => Err(outreach_canon::Error::new("Artifact readback failed").into()),
+        Err(e) if e.summary["type"] == "ArtifactDeferred" => Ok(None),
+        Err(e)
+            if message(&e).contains("file_runtime_not_ready")
+                || s(&e.summary["body_text"]).contains("file_runtime_not_ready") =>
+        {
+            Err(outreach_canon::Error::new(format!(
+                "Artifact {} could not be read: the Agent file runtime was not ready \
+                 (file_runtime_not_ready). Confirm every listed deliverable still exists unchanged \
+                 in your worktree and return the same final JSON.",
+                s(&a["agent_path"])
+            ))
+            .into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 struct CollectionClock {
     started: f64,
     previous: f64,
@@ -369,12 +404,23 @@ fn verify(
 ) -> StageResult<bool> {
     let reference = result["packet"]["artifact"].as_str().map(str::to_owned);
     let shortnote = row["kind"] == "shortnote";
+    let rules = r.shortnote_repairs(row, result).map_err(|e| StageError {
+        summary: object([
+            ("type", string("RuntimeError")),
+            ("message", string(e.to_string())),
+        ]),
+    })?;
     let mut remaining = vec![];
+    let mut uploads = BTreeSet::new();
     let mut progress = object([]);
     for a in array(&result["artifacts"]) {
         let key = artifact_key(artifacts.repo(), a)?;
         if let Some(value) = data["artifact_progress"].get(&key) {
             progress[&key] = value.clone();
+        }
+        if a.get("agent_path").is_some() && !["preserved", "verified"].contains(&s(&progress[&key]))
+        {
+            uploads.insert(s(&a["name"]).to_owned());
         }
         if reference.as_deref() == a["name"].as_str()
             || presentation.get(s(&a["name"])).is_some()
@@ -383,10 +429,29 @@ fn verify(
             remaining.push(a.clone());
         }
     }
+    // Check the selected text before *any* upload. In particular, a PDF
+    // preserved before a failed TeX check could never be rebuilt in place.
+    // Stage only pending Agent bytes. Existing Release readbacks are final.
+    let mut preview = Vec::new();
+    if rules.is_some() && !uploads.is_empty() {
+        remaining.retain(|a| {
+            if crate::shortnote_package::repair::selected(a) {
+                preview.push(a.clone());
+                uploads.contains(s(&a["name"]))
+            } else {
+                true
+            }
+        });
+    }
+    let mut staged = BTreeMap::<String, Vec<u8>>::new();
     data["artifact_progress"] = progress;
     if runtime.tick() {
         remaining.sort_by_key(|a| reference.as_deref() == a["name"].as_str());
     }
+    let first_upload = preview.len();
+    preview.append(&mut remaining);
+    let remaining = preview;
+    let mut checked_readback = false;
     let total = array(&result["artifacts"]).len();
     let within = |rt: &dyn Runtime| !rt.tick() || rt.now() < unit;
     let batch_size = if runtime.tick() {
@@ -403,7 +468,11 @@ fn verify(
         {
             return Ok(false);
         }
-        let mut width = if offset == 0 { 1 } else { batch_size };
+        let mut width = if offset <= first_upload {
+            1
+        } else {
+            batch_size
+        };
         if runtime.tick() && reference.is_some() && offset < remaining.len() - 1 {
             width = width.min(remaining.len() - offset - 1);
         }
@@ -426,29 +495,24 @@ fn verify(
                 {
                     return Ok(false);
                 }
-                if a.get("agent_path").is_some()
-                    && !["preserved", "verified"].contains(&s(&data["artifact_progress"][&key]))
-                {
-                    require(
-                        truth(&data["agent_id"]),
-                        "Agent file delivery needs its original Agent",
-                    )?;
-                    let descriptor = Artifact {
-                        path: s(&a["agent_path"]).into(),
-                        bytes: a["bytes"].as_u64().unwrap_or(0),
-                        sha256: s(&a["sha256"]).into(),
+                let name = s(&a["name"]);
+                if uploads.contains(name) {
+                    let raw = match staged.remove(name) {
+                        Some(bytes) => bytes,
+                        None => match read_agent_artifact(agents, s(&data["agent_id"]), a)? {
+                            Some(bytes) => bytes,
+                            None => return Ok(false),
+                        },
                     };
-                    let raw = match agents.artifacts(s(&data["agent_id"]), &[descriptor]) {
-                    Ok(mut v) if v.len() == 1 => v.remove(0),
-                    Ok(_) => return Err(outreach_canon::Error::new("Artifact readback failed").into()),
-                    Err(e) if e.summary["type"] == "ArtifactDeferred" => return Ok(false),
-                    Err(e) if format!("{} {}", message(&e), s(&e.summary["body_text"])).contains("file_runtime_not_ready") => return Err(outreach_canon::Error::new(format!("Artifact {} could not be read: the Agent file runtime was not ready (file_runtime_not_ready). Confirm every listed deliverable still exists unchanged in your worktree and return the same final JSON.", s(&a["agent_path"]))).into()),
-                    Err(e) => return Err(e),
-                };
                     if !within(runtime) {
                         return Ok(false);
                     }
                     metadata(result, shortnote, a, &raw)?;
+                    if offset < first_upload {
+                        presentation[name] = string(String::from_utf8_lossy(&raw));
+                        staged.insert(name.to_owned(), raw);
+                        return Ok(true);
+                    }
                     artifacts.preserve(a, &raw)?;
                     data["artifact_progress"][&key] = string("preserved");
                     observed = true;
@@ -498,6 +562,15 @@ fn verify(
             }
         }
         offset = end;
+        if offset == first_upload
+            && let Some(rules) = &rules
+        {
+            rules.check(result, presentation)?;
+            checked_readback = staged.is_empty();
+        }
+    }
+    if !checked_readback && let Some(rules) = &rules {
+        rules.check(result, presentation)?;
     }
     if let Some(a) = result["artifacts"].as_array_mut() {
         for a in a {

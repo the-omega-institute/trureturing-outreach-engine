@@ -1413,6 +1413,70 @@ print(json.dumps(dict(type='thread.started', thread_id='invented-session')))
         self.assertIn(reason, repair['repair'])
         self.assertFalse((self.directory / 'staged.json').exists())
 
+    def test_local_provenance_repair_resumes_before_upload_with_the_pinned_sentence(self):
+        from test_shortnote_provenance import WORKFLOW, WRITTEN, note
+        self.check_local_note_repair(WORKFLOW, note(''), ['Missing provenance sentence', WRITTEN])
+
+    def test_local_pronoun_repair_recovers_all_excerpts_from_selected_files(self):
+        from test_shortnote_provenance import WORKFLOW, PRONOUN_LABEL, note
+        # Exceed the 1024-character exception transport bound. The full prompt
+        # is reconstructed from the checked source, including the last line.
+        tex = note(scope='His first example. ' + 'She extended the proof. ' * 60 + '\nWe cite him here.')
+        self.check_local_note_repair(WORKFLOW, tex, [PRONOUN_LABEL, 'note.tex:3: His first example.',
+                                                     'note.tex:4: We cite him here.', '[2, §3, p. 3]'])
+
+    def test_local_manuscript_excerpts_stay_in_the_private_prompt(self):
+        self.directory.mkdir(parents=True)
+        prompt = self.directory / 'prompt.txt'
+        prompt.write_text('Original task.\n')
+        repair = 'Gendered third-person pronouns.\nnote.tex:2: His synthetic example.'
+        with (self.directory / '.lock').open('a') as lock, \
+             patch.object(local_run, 'native_with_inputs'), \
+             patch.object(local_run.subprocess, 'Popen') as launch, \
+             patch.object(local_run, 'wait_local', return_value=0):
+            local_run.launch_codex(self.row, self.directory, None, None, None, lock, {},
+                                   session='invented-session', repair=repair)
+        args = launch.call_args.args[0]
+        self.assertIn('resume', args)
+        self.assertIn('prompt.txt', args[-1])
+        self.assertNotIn('His synthetic', ' '.join(args))
+        self.assertIn(repair, prompt.read_text())
+
+    def check_local_note_repair(self, workflow, initial, expected):
+        from test_shortnote_provenance import note
+        self.row.update(kind='shortnote', request=request(kind='shortnote'))
+        self.row['request_hash'] = control.digest(self.row['request'])
+
+        def launch(*args, **kwargs):
+            self.assertFalse(self.releases.files)
+            repair = kwargs.get('repair')
+            if repair:
+                self.assertEqual(kwargs['session'], 'invented-session')
+                for text in expected:
+                    self.assertIn(text, repair)
+                self.assertIn('Rebuild the PDF', repair)
+            (self.directory / 'codex.jsonl').write_text(
+                '{"type":"thread.started","thread_id":"invented-session"}\n')
+            (self.directory / 'deliverables').mkdir(exist_ok=True)
+            tex = (note() if repair else initial).encode()
+            artifacts = []
+            for name, role, raw in [('note.pdf', 'note-pdf', b'%PDF-' + tex), ('note.tex', 'note-tex', tex)]:
+                path = 'deliverables/' + name
+                (self.directory / path).write_bytes(raw)
+                artifacts.append(dict(name=name, role=role, agent_path=path, release_tag='outreach-task-job-1',
+                                      bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()))
+            result = dict(schema_version=1, task_id=self.row['id'], outcome='completed', report='Synthetic.',
+                          packet=None, artifacts=artifacts, formalization_gaps=[],
+                          value_assessment=dict(verdict='incremental', reasons='New endpoint.'))
+            (self.directory / 'result.json').write_text(json.dumps(result))
+
+        with patch.object(control, 'shortnote_workflow', return_value=workflow), \
+             patch.object(local_run, 'launch_codex', side_effect=launch) as codex:
+            local_run.execute(self.row, self.releases, self.directory, {}, None)
+        self.assertEqual(codex.call_count, 2)
+        self.assertEqual(self.releases.files['outreach-task-job-1', 'note.tex'], note().encode())
+        self.assertTrue((self.directory / 'staged.json').exists())
+
     def test_local_repair_stages_saved_context_for_a_pre_manifest_prompt(self):
         from managed.publication import InvalidPackage
         self.row.update(kind='shortnote', request=request(kind='shortnote'))

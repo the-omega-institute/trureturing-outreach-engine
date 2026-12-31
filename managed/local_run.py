@@ -353,7 +353,7 @@ def preserve(result, row, releases, directory):
                         raw = control.read_release_artifact(releases, artifact, temp)
                 reviewed_metadata(reviewed_json(raw))
     control.verify_artifacts(result, releases, directory, local, 'local-codex',
-                             shortnote=row['kind']=='shortnote')
+                             shortnote=row['kind']=='shortnote', request=row['request'])
     control.validate_result(result, row, allow_packet_artifact=False)
     return result
 
@@ -416,7 +416,7 @@ def ingest(ledger, envelope, secret, *, config=None):
     require(all('agent_path' not in a for a in result['artifacts']), 'Local result needs preserved Release artifacts')
     presentation = {}
     control.verify_artifacts(result, ledger.releases, ledger.folder, shortnote=row['kind']=='shortnote',
-                             presentation=presentation)
+                             presentation=presentation, request=row['request'])
     data['result'] = result
     with tasks.tx():
         # Compare again at the actual ledger write boundary.
@@ -691,6 +691,14 @@ def launch_codex(row, directory, remote, timeout, cancel, lock, attempt, *, repa
             raise CleanupUnconfirmed(message)
         require(process.returncode == 0, process.stderr.strip() or 'Remote executor failed')
     else:
+        # Manuscript diagnostics include private, potentially long excerpts.
+        # Keep them in the freshly rebuilt task prompt, outside process argv.
+        if repair and '\n' in repair:
+            prompt_file = directory / 'prompt.txt'
+            require(not prompt_file.is_symlink(), 'Unsafe Codex prompt')
+            with prompt_file.open('a', encoding='utf-8') as output:
+                output.write('\n\n' + repair + '\n')
+            repair = 'Read the package repair at the end of prompt.txt and correct the deliverables and result.json.'
         # Only the split-policy preamble keeps CMA's NyxID GitHub reads.
         if row['request'].get('policy_revision'):
             state = Path.home() / '.nyxid'
@@ -783,7 +791,12 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
             path.write_text(canonical(binding))
         if staged.exists():
             return json.loads(staged.read_text())
-        retry = (native_package(directory, 'package-retry')
+        def package_prompt(action, **fields):
+            if row['kind'] == 'shortnote' and row['request']['inputs'].get('note_round') != 'draft':
+                fields['workflow'] = control.shortnote_workflow(row['request'])
+            return native_package(directory, action, **fields)
+
+        retry = (package_prompt('package-retry')
                  if remote and row['kind'] == 'shortnote' and not resume_only
                  and (directory / 'attempts').exists() else None)
         context_keys = ('thread_inputs', 'mailbox_history')
@@ -863,7 +876,7 @@ def execute(row, releases, directory, config, capacity, takeover=False, remote=N
                 if remote or repaired or not NATIVE.is_file():
                     raise
                 message = str(error)[:1024].encode('ascii', 'replace').decode()
-                repair = native_package(directory, 'package-repair-prompt', message=message)
+                repair = package_prompt('package-repair-prompt', message=message)
                 # A saved draft can predate the manifest. Resume with its own
                 # context in both the prompt and the native staging request.
                 data = {k: v for k, v in row['data'].items() if k not in context_keys}

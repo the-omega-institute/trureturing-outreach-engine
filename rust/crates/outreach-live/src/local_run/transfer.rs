@@ -68,6 +68,47 @@ fn repair_member_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
+fn repair_member_size(directory: &Path, path: &str) -> Result<Option<u64>> {
+    let Some(relative) = path.strip_prefix("deliverables/") else {
+        return Ok(None);
+    };
+    if relative.len() > 500
+        || relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || !relative
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+    {
+        return Ok(None);
+    }
+    for (offset, _) in path.match_indices('/') {
+        let parent = directory.join(&path[..offset]);
+        if !repair_member_metadata(&parent)?.is_some_and(|meta| meta.is_dir()) {
+            return Ok(None);
+        }
+    }
+    Ok(repair_member_metadata(&directory.join(path))?
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len()))
+}
+
+/// An oversized PDF may exclude the seed from transfer. The selected TeX
+/// and JSON can still supply repair locations under the same path guards.
+pub fn read_repair_member(directory: &Path, path: &str) -> Option<Vec<u8>> {
+    let size = repair_member_size(directory, path).ok()??;
+    if size > MAX_REPAIR_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(directory.join(path))
+        .ok()?
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 == size).then_some(bytes)
+}
+
 /// List only the regular files selected by the old result. None means a
 /// selected member is missing or invalid, or the seed exceeds the upload
 /// budget, including the result itself.
@@ -103,34 +144,13 @@ pub fn repair_members(result: &Path, directory: &Path) -> Result<Option<BTreeSet
         let Some(path) = path.as_str() else {
             return Ok(None);
         };
-        let Some(relative) = path.strip_prefix("deliverables/") else {
-            return Ok(None);
-        };
-        if relative.len() > 500
-            || relative
-                .split('/')
-                .any(|part| matches!(part, "" | "." | ".."))
-            || !relative
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-        {
-            return Ok(None);
-        }
         if !members.insert(path.to_owned()) {
             continue;
         }
-        for (offset, _) in path.match_indices('/') {
-            let parent = directory.join(&path[..offset]);
-            if !repair_member_metadata(&parent)?.is_some_and(|meta| meta.is_dir()) {
-                return Ok(None);
-            }
-        }
-        let Some(meta) =
-            repair_member_metadata(&directory.join(path))?.filter(|meta| meta.is_file())
-        else {
+        let Some(size) = repair_member_size(directory, path)? else {
             return Ok(None);
         };
-        let Some(budget) = remaining.checked_sub(meta.len()) else {
+        let Some(budget) = remaining.checked_sub(size) else {
             return Ok(None);
         };
         remaining = budget;

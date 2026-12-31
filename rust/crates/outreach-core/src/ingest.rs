@@ -237,6 +237,7 @@ pub struct InputAsset {
 const CLOSE_UNAVAILABLE: &str = "Owner-draft mailbox read failed";
 pub type CloseObservation<'a> = dyn Fn(&str, &str) -> Option<Value> + 'a;
 pub type NoteReleaseRead<'a> = dyn Fn(&str) -> Result<Value> + 'a;
+pub type ShortnoteWorkflow<'a> = dyn Fn(&Value) -> Result<Value> + 'a;
 pub type PendingMailJournal<'a> = dyn Fn(&BTreeSet<String>) -> Result<bool> + 'a;
 pub struct Replay<'a> {
     pub tables: Value,
@@ -254,6 +255,7 @@ pub struct Replay<'a> {
     /// Recorded mailbox observations by saved draft ID and Sent Internet Message-ID.
     pub close_observation: Option<&'a CloseObservation<'a>>,
     pub note_release: Option<&'a NoteReleaseRead<'a>>,
+    pub shortnote_workflow: Option<&'a ShortnoteWorkflow<'a>>,
     pub pending_mail_journal: Option<&'a PendingMailJournal<'a>>,
 }
 enum Undo {
@@ -278,12 +280,29 @@ impl<'a> Replay<'a> {
             resource,
             close_observation: None,
             note_release: None,
+            shortnote_workflow: None,
             pending_mail_journal: None,
             undo: None,
             stage_update_times: std::collections::VecDeque::new(),
             queue_event_times: std::collections::VecDeque::new(),
             queue_clock_values: std::collections::VecDeque::new(),
         }
+    }
+    pub(crate) fn shortnote_repairs(
+        &self,
+        row: &Value,
+        result: &Value,
+    ) -> Result<Option<shortnote_package::repair::Rules>> {
+        if row["kind"] != "shortnote"
+            || result["outcome"] != "completed"
+            || row["request"]["inputs"]["note_round"] == "draft"
+        {
+            return Ok(None);
+        }
+        let read = self
+            .shortnote_workflow
+            .ok_or_else(|| outreach_canon::Error::new("Pinned short-note workflow unavailable"))?;
+        shortnote_package::repair::Rules::read(&read(&row["request"])?)
     }
     fn push_row(&mut self, table: &'static str, value: Value) -> Result<()> {
         let len = self.rows(table).len();
@@ -1590,6 +1609,9 @@ impl<'a> Replay<'a> {
             if let Some(slot) = presentation.get_mut(s(&a["name"])) {
                 *slot = string(String::from_utf8_lossy(&raw));
             }
+        }
+        if let Some(rules) = self.shortnote_repairs(&row, &v["result"])? {
+            rules.check(&v["result"], &presentation)?;
         }
         let mut data = candidate["data"].clone();
         data["result"] = v["result"].clone();

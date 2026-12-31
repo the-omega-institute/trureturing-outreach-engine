@@ -6,6 +6,45 @@ use std::{
 };
 
 #[test]
+fn note_bindings_port_matches_core_canonical_bytes() {
+    let mut request = parse(
+        r#"{"schema":"outreach.note-bindings.v1",
+        "task":{"kind":"reply","owner":"contact-fixture"},
+        "tasks":[{"id":"note-fixture","kind":"shortnote","owner":"contact-fixture",
+        "state":"verified","revision":3,"updated":1,
+        "request":{"workflow_hash":"fixture-workflow","inputs":{}},
+        "data":{"result":{"outcome":"completed","headline":"Synthetic result"},
+        "review":{"reviewer":"hosted-cma-review","verdict":"PASS","binding":{
+        "task_id":"note-fixture","workflow_hash":"fixture-workflow","result_hash":""}}}}]}"#,
+    )
+    .unwrap();
+    request["tasks"][0]["data"]["review"]["binding"]["result_hash"] =
+        outreach_canon::digest(&request["tasks"][0]["data"]["result"])
+            .unwrap()
+            .into();
+    let expected = outreach_core::source_notes::bindings::resolve(&request).unwrap();
+    assert_eq!(expected["entries"].as_array().unwrap().len(), 1);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_outreach-creation-recovery"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(canonical(&request).unwrap().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        format!("{}\n", canonical(&expected).unwrap()).as_bytes()
+    );
+}
+
+#[test]
 fn new_recovery_schemas_enforce_the_existing_input_bound() {
     for request in [
         r#"{"schema":"outreach.zenodo-windows.v1"}"#,

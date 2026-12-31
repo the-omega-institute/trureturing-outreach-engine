@@ -300,6 +300,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    if request["schema"] == outreach_core::source_notes::bindings::SCHEMA {
+        let response = outreach_core::source_notes::bindings::resolve(&request)?;
+        println!("{}", outreach_canon::canonical(&response)?);
+        return Ok(());
+    }
     if request["schema"] == outreach_core::source_notes::siblings::SCHEMA {
         let response = outreach_core::source_notes::siblings::resolve(&request)?;
         println!("{}", dumps(&response, SerializeOptions::default())?);

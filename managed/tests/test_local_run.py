@@ -213,12 +213,13 @@ class LocalRunTests(unittest.TestCase):
         self.assertEqual(self.ledger.tasks.get(row['id']), row)
 
     def test_existing_context_is_not_refetched(self):
-        row = copy.deepcopy(self.row)
-        row['kind'] = row['request']['kind'] = 'reply'
-        row['request']['workflow_hash'] = control.workflow('reply')
+        row = self.ledger.tasks.add(request('reply-local', 'other', 'reply'))
         row['data']['mailbox_history'] = {'complete': True}
         with patch('managed.affairs._live_mailbox') as adapter:
-            self.assertEqual(local_run.prepare(row, self.ledger, {}), row)
+            prepared = local_run.prepare(row, self.ledger, {})
+        self.assertEqual(prepared['data'].pop('note_bindings'),
+                         {'scope': 'pinned and correspondent exact PASS', 'entries': [], 'omitted': 0})
+        self.assertEqual(prepared, row)
         adapter.assert_not_called()
 
     def test_signed_ingest_is_reviewable_durable_idempotent_and_never_dispatches_cma(self):
@@ -519,7 +520,7 @@ class LocalRunTests(unittest.TestCase):
         data = self.row['data']
         data.update(thread_inputs={'thread': [{'attachments': [ref]}]},
                     mailbox_history={'messages': [{'attachments': [ref]}]},
-                    sibling_inventory={'entries': [ref]}, prompt_offload=stub)
+                    sibling_inventory={'entries': [ref]}, note_bindings={'entries': [ref]}, prompt_offload=stub)
         prompt = self.directory / 'prompt.txt'
         prompt.write_text('LOCAL RUNTIME:\nOld prompt without a manifest.\n')
         marker = 'PRE-STAGED RELEASE INPUTS\n'
@@ -536,7 +537,7 @@ class LocalRunTests(unittest.TestCase):
             self.assertEqual(job['release_repo'], self.remote.repo)
             self.assertEqual(job['release_inputs'], [reply['inputs'], data['thread_inputs'],
                                                      data['mailbox_history'], data['sibling_inventory'],
-                                                     data['prompt_offload']])
+                                                     data['note_bindings'], data['prompt_offload']])
             self.assertEqual(job['cancel'], str(cancel))
             self.assertNotIn('argv', job)
             self.assertNotIn('service', job)

@@ -234,7 +234,7 @@ fn result_id(row: &Value) -> &str {
     .unwrap_or_default()
 }
 
-fn own_problem_ids(row: &Value) -> BTreeSet<String> {
+pub(crate) fn own_problem_ids(row: &Value) -> BTreeSet<String> {
     let i = &row["request"]["inputs"];
     let mut ids = field_ids(&[
         i,

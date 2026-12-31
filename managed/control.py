@@ -1228,7 +1228,7 @@ def prepare_task_prompt(row,releases,folder,config,oracle_capacity=None):
         obj=projected
         for key in root:obj=obj.get(key,{})
         for key,value in obj.items():
-            if key in {'previous_result','thread','thread_inputs','sibling_inventory','sibling_notes','mailbox_history','prior_context',
+            if key in {'previous_result','thread','thread_inputs','sibling_inventory','note_bindings','sibling_notes','mailbox_history','prior_context',
                        'previous_review','review','review_feedback','review_artifacts','artifacts','feedback',
                        'checkpoint_artifacts','holding_entries'}:
                 # Size the entire inline field, including latest_sent and drafts
@@ -1772,8 +1772,13 @@ reports out of prior_work_check.
 ''' if row['kind']=='shortnote' and row['request']['inputs'].get('note_round')!='draft' else '')+('''If
 this result uses any Outreach short note in the letter or handoff, identify its
 exact reviewed version in top-level note_sources as a list of {task_id, result_hash}
-using the supplied task/result bindings. Use only a completed note with an exact
-independent PASS and eligible final round. If the source cannot be verified, hold.
+using only eligible entries from the supplied note_bindings field, which includes
+this task's own pinned bindings. Use only a completed note with an exact independent
+PASS and eligible final round. Entries with a failure reason cannot be used. If a
+note the letter or handoff needs is absent from note_bindings, do not read any control
+snapshot or ledger asset; hold with a report that names the missing note. If
+note_bindings has scope unavailable, hold with a report that says the binding data
+was unavailable. If the source cannot be verified, hold.
 ''' if row['kind'] in {'firstcontact', 'reply', 'mathesis'} else '')+('''Execute exactly inputs.submission_round (missing = improve) from
 managed/submission/workflow.json, applying rounds_policy, quality_bar and the stages;
 stop at that round's deliverable. The evidence artifact must contain the per-round
@@ -1833,6 +1838,8 @@ mailbox observation follow the same registry_patch contract.
 '''+connection+canonical(row['request'])+(
         '\nCOORDINATOR-RESOLVED SIBLING INVENTORY (read-only ledger snapshot; request remains immutable):\n'
         +canonical(row['data']['sibling_inventory']) if row['kind']=='shortnote' and 'sibling_inventory' in row.get('data',{}) else '')+(
+        '\nCOORDINATOR-RESOLVED note_bindings (read-only ledger snapshot; request remains immutable):\n'
+        +canonical(row['data']['note_bindings']) if row['kind'] in {'reply','firstcontact','mathesis'} and 'note_bindings' in row.get('data',{}) else '')+(
         '\nCOORDINATOR-RESOLVED THREAD INPUTS (verified Graph read; request remains immutable):\n'
         +canonical(row['data']['thread_inputs']) if row.get('data',{}).get('thread_inputs') else '')+(
         ('''\nCOORDINATOR MAILBOX HISTORY (fresh Graph snapshot; request remains immutable):
@@ -4934,6 +4941,9 @@ def advance(ledger,cma,config,folder,revision=None,mailbox=None,oracle_capacity=
                             if row['kind']=='shortnote':
                                 from .source_notes import sibling_inventory
                                 row['data']['sibling_inventory']=sibling_inventory(tasks,row['id'])
+                            if row['kind'] in {'reply','firstcontact','mathesis'}:
+                                from .source_notes import note_bindings
+                                data['note_bindings']=row['data']['note_bindings']=note_bindings(tasks,row['id'])
                             prompt=prepare_task_prompt(row,ledger.releases,folder,config,oracle_capacity)
                         if row['data'].get('prompt_offload'):data['prompt_offload']=row['data']['prompt_offload']
                         data.update(prompt=prompt,command_key='outreach-command-'+row['request_hash'],

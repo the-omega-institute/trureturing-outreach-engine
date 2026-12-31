@@ -1601,12 +1601,12 @@ In a short note, and in the PASSed note bytes that a Mathesis handoff or a lette
 permitted and required process sentence, closing the verification section: "This result was
 found with trureturing, the authors' AI orchestration system; its Codex agents wrote the proof
 and the Lean formalization, and the note is deposited only after an independent review passes it."
-A note without Lean formalization uses the same sentence ending 'its Codex agents wrote the proof, and the note is deposited only after an independent review passes it.' This sentence is exempt from the process-wording prohibitions in this prompt. Submission manuscripts use only the locked AI statement above.
+A note without Lean formalization uses the same sentence ending 'its Codex agents wrote the proof, and the note is deposited only after an independent review passes it.' Either form of this sentence is exempt from the process-wording prohibitions in this prompt. Submission manuscripts use only the locked AI statement above.
 For a Mathesis handoff, deliver the selected PASSed note bytes unchanged: the PDF, every
 source-archive member, and metadata.json including its revision, byte-identical to the reviewed
 artifacts. Never edit, recompile, reword, add or remove a sentence, or raise the revision during
 the handoff. If you believe any wording in the selected artifacts violates a rule, report the
-exact file and lines in your report instead of changing the artifacts; any needed change must
+exact file and lines in your report and still deliver the unchanged bytes; any needed change must
 go back through short-note review.
 Oracle reviews go through the NyxID oracle broker only: nyxid proxy request oracle
 api/v1/oracle/openai/v1/chat/completions --method POST --data @ask.json with

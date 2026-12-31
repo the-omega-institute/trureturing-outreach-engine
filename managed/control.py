@@ -1596,11 +1596,18 @@ preface or internal-process wording. Finalize-round deliverables must omit 'prov
 'private preparation draft' banners. Ask only genuine research questions.
 Reader-facing files (PDF, TeX, README, metadata, checker output) never link or cite internal
 trureturing or Outreach issues, pull requests or provenance pages and never describe how the
-work was produced; cite public scientific sources and pinned .lean files only. For a Mathesis
-handoff whose selected approved note or archive contains such wording, prepare the next
-revision changing only those sentences or fields to neutral coverage statements, rebuild,
-confirm identical mathematics and checker output, bind the handoff to the new hashes and
-report the exact changes, instead of holding.
+work was produced; cite public scientific sources and pinned .lean files only.
+In a short note, and in the PASSed note bytes that a Mathesis handoff or a letter carries, the fixed provenance sentence prescribed by the pinned research/workflow.json is the one
+permitted and required process sentence, closing the verification section: "This result was
+found with trureturing, the authors' AI orchestration system; its Codex agents wrote the proof
+and the Lean formalization, and the note is deposited only after an independent review passes it."
+A note without Lean formalization uses the same sentence ending 'its Codex agents wrote the proof, and the note is deposited only after an independent review passes it.' This sentence is exempt from the process-wording prohibitions in this prompt. Submission manuscripts use only the locked AI statement above.
+For a Mathesis handoff, deliver the selected PASSed note bytes unchanged: the PDF, every
+source-archive member, and metadata.json including its revision, byte-identical to the reviewed
+artifacts. Never edit, recompile, reword, add or remove a sentence, or raise the revision during
+the handoff. If you believe any wording in the selected artifacts violates a rule, report the
+exact file and lines in your report instead of changing the artifacts; any needed change must
+go back through short-note review.
 Oracle reviews go through the NyxID oracle broker only: nyxid proxy request oracle
 api/v1/oracle/openai/v1/chat/completions --method POST --data @ask.json with
 {"model":"oracle/chrono-chatgpt-pro-pool","stream":true,"messages":[...]} (one question per
@@ -1636,13 +1643,13 @@ workspace run python3 "$engine/managed/runtime.py" --runtime .runtime/tex --sour
 --output deliverables (substitute the actual main source). This installs the
 checksum-pinned official Tectonic engine in the task only. Never retain the
 runtime/cache as an artifact and never put runtime.py into a public source archive;
-its README tells readers to build with Tectonic 0.17.0 or pdflatex/bibtex directly. Rebuild and visually inspect the final PDF.
+its README tells readers to build with Tectonic 0.17.0 or pdflatex/bibtex directly. Rebuild and visually inspect the final PDF (never in a Mathesis handoff, which reuses the PASSed PDF).
 Everything a reader or correspondent receives (PDF, README, verify scripts and their output,
 JSON metadata) states coverage in neutral scientific terms: which Lean declaration proves which
 statement, which parts are written proofs, which are finite checks. It never contains process
 wording such as 'no Lean run', 'not executed here', 'inspected, not run', 'kernel build',
 'axiom audit', 'receipt', 'private input', 'runtime installer', 'this task', 'sending approval'
-or 'review'; keep those facts in the private evidence report only.
+or 'review' (the fixed short-note provenance sentence above excepted); keep those facts in the private evidence report only.
 A reply must answer the actual latest message and preserve user-owned decisions.
 Never draft a letter about our own unfinished work (the owner 2026-11-01): if the reply depends on
 a deliverable we owe (verification package, revised file, proof, certificate), produce that

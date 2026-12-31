@@ -80,6 +80,34 @@ class StagingTests(unittest.TestCase):
             return control.task_prompt({'kind': kind, 'request': task, 'data': {}},
                                        {'service': 'api-github-pat', 'user_service_id': 'sample-connection'})
 
+    def test_mathesis_handoff_preserves_passed_bytes_and_required_provenance(self):
+        provenance = (
+            "This result was found with trureturing, the authors' AI orchestration system; "
+            'its Codex agents wrote the proof and the Lean formalization, and the note is '
+            'deposited only after an independent review passes it.'
+        )
+        for split in (False, True):
+            with self.subTest(split=split):
+                text = ' '.join(self.prompt(split, 'mathesis').split())
+                self.assertNotIn('neutral coverage statements', text)
+                self.assertNotIn('instead of holding', text)
+                for instruction in (
+                    'In a short note, and in the PASSed note bytes that a Mathesis handoff or a letter '
+                    'carries, the fixed provenance sentence prescribed by the pinned research/workflow.json '
+                    'is the one permitted and required process sentence, closing the verification '
+                    f'section: "{provenance}"',
+                    "A note without Lean formalization uses the same sentence ending 'its Codex agents wrote the proof, and the note is deposited only after an independent review passes it.' This sentence is exempt from the process-wording prohibitions in this prompt. Submission manuscripts use only the locked AI statement above.",
+                    'For a Mathesis handoff, deliver the selected PASSed note bytes unchanged: '
+                    'the PDF, every source-archive member, and metadata.json including its revision, '
+                    'byte-identical to the reviewed artifacts.',
+                    'Never edit, recompile, reword, add or remove a sentence, or raise the revision '
+                    'during the handoff.',
+                    'If you believe any wording in the selected artifacts violates a rule, report '
+                    'the exact file and lines in your report instead of changing the artifacts; '
+                    'any needed change must go back through short-note review.',
+                ):
+                    self.assertIn(instruction, text)
+
     def test_prompt_uses_staged_runtime_for_linux_and_macos_pdf_builds(self):
         for kind in control.KINDS - {'daily'}:
             with self.subTest(kind=kind):

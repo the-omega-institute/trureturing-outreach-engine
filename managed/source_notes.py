@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import json
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -237,6 +238,7 @@ def _note_bindings(tasks, task_id):
 
 def _sibling_inventory(tasks, task_id):
     """Read ledger evidence only. Never populate the coverage cache during dispatch."""
+    from .location import settings
     from .pipeline import note_coverage, replaceable_note
     from .note_revisions import source_links
 
@@ -244,7 +246,7 @@ def _sibling_inventory(tasks, task_id):
         return {k: value[k] for k in keys if k in value} if isinstance(value, dict) else {}
 
     def coordinates(value):
-        keys = ('arxiv', 'arxiv_id', 'source_arxiv', 'doi', 'source_doi', 'posing_source_url',
+        keys = ('arxiv', 'arxiv_id', 'source_arxiv', 'oeis', 'oeis_id', 'doi', 'source_doi', 'posing_source_url',
                 'source_url', 'paper_id', 'posing_source_id')
         result = fields(value, keys)
         for name in ('source', 'posing_source'):
@@ -258,6 +260,40 @@ def _sibling_inventory(tasks, task_id):
     def record(value):
         return {**fields(value, ('result_id', 'problem_id', 'id', 'result_ids', 'problem_ids')),
                 **coordinates(value)}
+
+    def evidence(value):
+        # validate_result records headline/report text, never embedded metadata
+        # or artifact bodies. Match Rust's 2048-character limit + one lookahead.
+        projected = {key: value[key][:2049] for key in ('headline', 'report', 'outcome')
+                     if isinstance(value, dict) and isinstance(value.get(key), str)}
+        # Mechanical mirror of evidence.rs opening(): only the first sentence
+        # of report crosses the port; headline retains its bounded prefix.
+        report = projected.get('report', '')
+        abbreviations = ('cf.', 'e.g.', 'i.e.', 'et al.', 'prof.', 'dr.', 'resp.', 'thm.',
+                         'prop.', 'eq.', 'p.', 'pp.', 'sec.', 'fig.', 'lemma.', 'vs.')
+        for match in re.finditer(r'[.!?](?=[^\S\x1c-\x1f]|$)', report[:2048]):
+            end = match.end()
+            # The lookahead character may be just outside the 2048-char prefix.
+            if end < len(report) and (not report[end].isspace() or report[end] in '\x1c\x1d\x1e\x1f'):
+                continue
+            prefix = report[:end]
+            abbreviation = prefix.endswith('.') and any(
+                prefix[-len(a):].lower() == a and
+                (len(prefix) == len(a) or not prefix[-len(a)-1].isalpha()) for a in abbreviations)
+            initial = (prefix.endswith('.') and len(prefix) >= 2 and 'A' <= prefix[-2] <= 'Z'
+                       and (len(prefix) == 2 or not prefix[-3].isalpha()))
+            if not abbreviation and not initial:
+                projected['report'] = prefix
+                break
+        return projected
+
+    # The current ledger records no DOI; retain this public-only allowlist for
+    # future version and concept DOI readbacks, mirrored by Rust's citation().
+    citation_fields = ('title', 'version', 'revision', 'version_date', 'publication_date', 'date',
+                       'version_doi', 'doi', 'concept_doi', 'conceptdoi', 'url')
+
+    def public_metadata(value):
+        return fields(value, citation_fields)
 
     def details(item, request, handles):
         inputs = request['inputs']
@@ -277,15 +313,29 @@ def _sibling_inventory(tasks, task_id):
         row = {**{key: item[key] for key in ('id', 'kind', 'owner', 'state')}, 'request': request, 'data': data}
         receipt = delivery.get('receipt') or {}
         publication = receipt.get('publication')
+        collected = delivery.get('collected_paper')
+        if not isinstance(collected, dict):
+            collected = {}
         return {
             'replaceable': replaceable_note({**row, 'data': handles}),
             'parents': [link['task_id'] for link in source_links(row)],
             'reviewed': list(note_coverage([row], tasks)),
-            'publication': fields(data.get('publication_loop'), ('phase', 'problem_ids', 'doi', 'url')),
+            'data': {**handles, **({'result': evidence(data['result'])} if 'result' in data else {})},
+            'publication': {**fields(data.get('publication_loop'), ('phase', 'problem_ids')),
+                            **public_metadata(data.get('publication_loop'))},
             'delivery': {'phase': delivery.get('phase'),
                          'version': receipt.get('version'),
-                         'publication': fields(publication, ('id', 'doi', 'url', 'public', 'version', 'state')),
-                         'collected_paper': fields(delivery.get('collected_paper'), ('id',)),
+                         'receipt': fields(receipt, ('schema', 'status', 'work_id', 'version', 'public_path',
+                                                    'pdf_sha256', 'source_sha256')),
+                         'publication': fields(publication, ('id', 'public', 'state', *citation_fields)),
+                         'collected_paper': {
+                             **fields(collected, ('id', 'published_on', *citation_fields)),
+                             'versions': [fields(version, ('published_on', *citation_fields))
+                                          for version in collected.get('versions', [])
+                                          if isinstance(version, dict)]
+                             if isinstance(collected.get('versions'), list) else []},
+                         'metadata': {**public_metadata(metadata),
+                                      'paper': public_metadata(metadata.get('paper'))},
                          'origin': fields(metadata.get('origin'), ('problem_ids',)),
                          'record': fields((metadata.get('review') or {}).get('record'), ('problem_ids',))},
         }
@@ -312,13 +362,19 @@ def _sibling_inventory(tasks, task_id):
             result = {}
         link = inputs.get('pipeline')
         projected = {**record(inputs), **fields(inputs, ('sent_revision_result_id', 'note_round')),
-                     **{k: None for k in ('previous_result', 'note_sources', 'automation_parent') if k in inputs},
-                     'result': record(result), 'problem': record(inputs.get('problem')),
+                     **{k: None for k in ('note_sources', 'automation_parent') if k in inputs},
+                     'result': {**evidence(result), **record(result)}, 'problem': record(inputs.get('problem')),
                      'result_problem': record(result.get('problem')), 'upstream': coordinates(result.get('upstream'))}
+        if 'previous_result' in inputs:
+            projected['previous_result'] = evidence(inputs['previous_result'])
         if isinstance(link, dict):
             projected['pipeline'] = {**record(link), **fields(link, ('scenario', 'source_identity'))}
         row.update(owner=item['owner'], request={'inputs': projected}, data=handles)
         try:
+            # Keep immutable request links even when later result/delivery
+            # evidence is malformed. They identify a skipped publication's line.
+            row['parents'] = [link['task_id'] for link in source_links({
+                'request': request, 'data': {}})]
             row.update(details(item, request, handles))
         except malformed:
             # Keep the recoverable IDs and source coordinates, never infer a PASS.
@@ -326,7 +382,26 @@ def _sibling_inventory(tasks, task_id):
         return row
 
     projected = []
-    skipped = 0
+    skipped_tasks = []
+
+    def skipped_task(item):
+        # Recover only existing identity fields. Rust groups missing evidence
+        # with its result line; an unreadable request stays a distinct unknown.
+        request = {}
+        try:
+            request = json.loads(item['request'])
+        except (TypeError, ValueError, RecursionError):
+            pass
+        inputs = request.get('inputs') if isinstance(request, dict) else None
+        try:
+            parents = [link['task_id'] for link in source_links({
+                'request': {'inputs': inputs if isinstance(inputs, dict) else {}}, 'data': {}})]
+        except malformed:
+            parents = []
+        return {**fields(dict(item), ('id', 'kind', 'owner', 'state')), 'parents': parents,
+                'request': {'inputs': shortnote_request_row({
+                    'id': item['id'], 'kind': item['kind'], 'owner': item['owner'],
+                    'request': {'inputs': inputs if isinstance(inputs, dict) else {}}})['request']['inputs']}}
     for item in tasks.db.execute("""
             WITH ledger AS (
                 SELECT rowid AS seq, id, kind, owner, state, revision, request,
@@ -341,8 +416,8 @@ def _sibling_inventory(tasks, task_id):
             FROM ledger t WHERE data IS NULL OR kind IN ('shortnote','mathesis')
                 OR json_type(data,'$.continuation_id') = 'text' ORDER BY seq""", (WORKFLOW_CHANGED,)):
         if item['data_type'] is None:
-            # Invalid JSON may also hide a continuation registered by another kind.
-            skipped += 1
+            if item['state'] != 'superseded':
+                skipped_tasks.append(skipped_task(item))
             continue
         try:
             if item['data_type'] != 'object':
@@ -350,7 +425,7 @@ def _sibling_inventory(tasks, task_id):
             projected.append(project(item))
         except malformed:
             if item['state'] != 'superseded':
-                skipped += 1
+                skipped_tasks.append(skipped_task(item))
     sources, posing = [], {}
     for rid, identity, payload in tasks.db.execute('SELECT result_id,identity,payload FROM pipeline_sources'):
         if not rid:
@@ -364,7 +439,8 @@ def _sibling_inventory(tasks, task_id):
             continue
         posing[rid] = [coordinates(source), coordinates(source.get('problem')), coordinates(source.get('upstream'))]
     inventory = call_native({'schema': 'outreach.sibling-inventory.v1', 'task_id': task_id,
-                             'tasks': projected, 'sources': sources, 'posing': posing, 'skipped': skipped,
+                             'mathesis_base_url': settings('mathesis').get('base_url', ''),
+                             'tasks': projected, 'sources': sources, 'posing': posing, 'skipped_tasks': skipped_tasks,
                              **_evidence(tasks.db, projected, advisory=True)}, program='outreach-creation-recovery',
                             label='Sibling inventory')
     skipped = inventory.pop('skipped', 0)

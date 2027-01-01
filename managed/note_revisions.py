@@ -62,6 +62,37 @@ SIBLING_INVENTORY_INSTRUCTION = (
     "answer as your result, even as a corollary. Cite another note only through its public published "
     "link. Never write inventory task IDs or ledger states into note.tex, metadata.json or any public file."
 )
+SIBLING_CITATION_INSTRUCTION = (
+    "A published entry is our own earlier public note on the same source; when this note uses, extends "
+    "or re-proves any of its results, cite it in the bibliography at the point of use by its exact title, "
+    "version and date, using the entry's doi or else its public url, and do not present those results as new."
+)
+
+
+def sibling_inventory_prompt(inventory, original_scope=None):
+    """Mechanical mirror of source_notes::siblings::prompt; byte parity tested.
+
+    Evidence-derived sources support citations but retain conservative ownership.
+    The original dispatch scope survives offloading of the inventory to a stub.
+    """
+    scope = original_scope if isinstance(original_scope, str) else inventory.get('scope', '')
+    deferred = ''
+    if scope in ('same source and input IDs', 'derived source and input IDs'):
+        rule = SIBLING_CITATION_INSTRUCTION
+    elif inventory.get('offloaded') is True and not scope:
+        rule = ("Read the offloaded inventory's scope. For 'same source and input IDs' or "
+                "'derived source and input IDs', apply the published-entry citation rule below.")
+        deferred = '\n' + SIBLING_CITATION_INSTRUCTION
+    else:
+        rule = ('This inventory does not establish a shared source. Use public published links for entries '
+                'you cite; the general attribution requirements still apply.')
+    return ('\nCOORDINATOR-RESOLVED SIBLING INVENTORY (read-only ledger snapshot; request remains immutable):\n'
+            + canonical(inventory) + '\nCURRENT SIBLING CITATION RULE (replaces only older sibling-citation wording; '
+            'general attribution requirements still apply):\n' + rule + deferred + '\n'
+            "If scope is not 'same source and input IDs' or omitted > 0, treat unlisted same-source problems "
+            "as owned by another note. This includes 'derived source and input IDs', 'input IDs only' and 'unavailable'.\n")
+
+
 INSTRUCTIONS = (
     'Merge the short-note head with the exact sent note revisions in selected_inputs. '
     'Keep every change sent to the correspondent and every addition on the short-note line, '

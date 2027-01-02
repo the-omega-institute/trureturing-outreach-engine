@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from managed import automation, control, note_revisions, pipeline, publication
+from managed import automation, control, local_run, note_revisions, pipeline, publication
 from test_packet_artifact import PacketReleases
 from test_result_repair import RepairCMA
 from test_tasks import request
@@ -248,6 +248,87 @@ class MetadataAcceptanceTests(unittest.TestCase):
         self.assertEqual(inputs['review_feedback'], review)
         self.assertEqual(inputs['previous_result'], row['data']['result'])
         self.assertEqual(inputs['review_revisions'], 1)
+        self.assertIn(note_revisions.OWN_UPSTREAM_CREDIT_INSTRUCTION, control.task_prompt(child))
+
+    def test_own_upstream_credit_policy_matches_writer_instruction(self):
+        instruction = (
+            'In a short note, before claiming an answer as new, search the public upstream repository '
+            'the-omega-institute/trureturing at a pinned revision (filter its file tree, Lean files and Blueprint '
+            "digests locally or read through the GitHub contents API by the source paper's title, problem or "
+            "question number and the source author's surname; never put a personal name into an outside search "
+            'engine) and our own published notes for an earlier answer to the same question or a special case, '
+            'other than the upstream result and pinned Lean files this note presents. When one exists, credit it '
+            'where the note uses it and in the prior-work paragraph: a trureturing answer by its pinned public '
+            '.lean file link, declaration name and the date it first appeared upstream; a published note of ours '
+            'by exact title, version, date and DOI, as for sibling notes. State precisely what this note adds. '
+            'Such earlier answers of ours are not third-party prior work: keep them out of the structured '
+            'prior_work_check and out of the title.'
+        )
+        self.assertEqual(note_revisions.OWN_UPSTREAM_CREDIT_INSTRUCTION, instruction)
+        policy = json.loads((control.ENGINE_ROOT / 'managed/research/workflow.json').read_text())['short_note']
+        self.assertEqual(policy['prior_work_check']['own_upstream_credit'], instruction)
+        repairs = ' '.join(policy['uplift_round']['required_repairs'])
+        self.assertIn(
+            "Never call our own trureturing or Lean development a 'prior proof' in the title or in "
+            'prior_work_check; an earlier trureturing answer to the same question is credited in the prior-work '
+            'paragraph as prior_work_check.own_upstream_credit says.',
+            repairs)
+        self.assertIn(
+            '; our own trureturing or Mathesis records are not third-party prior work: cite them in the '
+            'verification section, and cite an earlier answer of ours to the same question also in the prior-work '
+            'paragraph (prior_work_check.own_upstream_credit).',
+            repairs)
+        self.assertTrue(note_revisions.ATTRIBUTION_INSTRUCTION.endswith(instruction))
+        self.assertIn(instruction, note_revisions.INSTRUCTIONS)
+
+    def test_own_upstream_credit_excludes_the_presented_upstream_result(self):
+        self.assertIn(
+            'other than the upstream result and pinned Lean files this note presents',
+            note_revisions.OWN_UPSTREAM_CREDIT_INSTRUCTION)
+
+    def test_review_bounces_uncredited_earlier_answers(self):
+        review = (control.ENGINE_ROOT / 'managed/research/review.md').read_text()
+        self.assertIn(
+            'BOUNCE a note whose title or abstract presents a previously proved result as\n'
+            "new, that restates a passed sibling note's results without citing it, or that\n"
+            "labels a counterexample 'refuted-and-corrected' without a corrected statement.\n"
+            'Also BOUNCE a short note that presents as new an answer the public trureturing\n'
+            'repository or one of our published notes gave earlier (other than the upstream\n'
+            'result and pinned Lean files the note itself presents), unless it credits that\n'
+            'answer with its pinned file, declaration and date (or title, version, date and\n'
+            'DOI) and states what the note adds.\n',
+            review)
+
+    def test_own_upstream_credit_reaches_every_shortnote_writer_prompt(self):
+        instruction = note_revisions.OWN_UPSTREAM_CREDIT_INSTRUCTION
+        paths = {
+            'draft': {'note_round': 'draft'},
+            'standalone': {},
+            'initial-uplift': {'note_round': 'uplift'},
+            'closure': {'automation_parent': {'purpose': 'shortnote-closure'}},
+            'value-uplift': {'automation_parent': {'purpose': 'shortnote-value-uplift'}},
+            'review-revision': {'review_feedback': {'verdict': 'BOUNCE', 'reason': '1. Cite the earlier answer.'}},
+            'user-answer': {'automation_parent': {'purpose': 'user-answer'}},
+            'guard-continuation': {'automation_parent': {'purpose': 'guard-continuation'}},
+            'sent-revision-merge': {'sent_revision_result_id': 'alpha',
+                                    'instructions': note_revisions.INSTRUCTIONS},
+        }
+        for path, inputs in paths.items():
+            for split in (False, True):
+                row = copy.deepcopy(self.row)
+                row['request']['inputs'].update(inputs)
+                if split:
+                    row['request']['policy_revision'] = 'b' * 40
+                prompts = {
+                    'cma': control.prepare_task_prompt(row, None, None, {}),
+                    'local': local_run.prompt(row, {}, None),
+                    'remote': local_run.prompt(row, {}, None, {'service': 'fixture'}),
+                }
+                for lane, prompt in prompts.items():
+                    with self.subTest(path=path, split=split, lane=lane):
+                        self.assertEqual(prompt.split('TASK:\n', 1)[0].count(instruction), 1)
+                        self.assertIn('the one permitted and required process sentence', ' '.join(prompt.split()))
+                        self.assertEqual(prompt.count(note_revisions.SIBLING_INVENTORY_INSTRUCTION), 1)
 
     def test_citation_style_is_in_the_reviewed_report_only(self):
         tex = b'See the proof.\n\\cite{demo}\n'

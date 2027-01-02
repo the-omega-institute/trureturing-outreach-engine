@@ -355,7 +355,7 @@ class FilingTests(unittest.TestCase):
     def test_result_contract_and_policy_cover_the_structured_check(self):
         policy = json.loads((Path(control.__file__).parent / 'research/workflow.json').read_text())
         self.assertEqual(set(policy['short_note']['prior_work_check']),
-                         {'result_field', 'resolution_date', 'items', 'evidence_section'})
+                         {'own_upstream_credit', 'result_field', 'resolution_date', 'items', 'evidence_section'})
         for malformed in (None, [], {'verdict': 'earlier', 'items': []}, {'verdict': 'prior-exists'},
                           {'verdict': 'prior-exists', 'items': ['text']}):
             with self.subTest(check=malformed), self.assertRaises(ValueError):

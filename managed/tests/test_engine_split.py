@@ -141,6 +141,15 @@ class StagingTests(unittest.TestCase):
                 ):
                     self.assertNotIn(stale, text)
 
+    def test_shortnote_provenance_is_the_only_process_wording_exception(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                text = ' '.join(self.prompt(split, 'shortnote').split())
+                self.assertIn('the one permitted and required process sentence', text)
+                self.assertIn('Either form of this sentence is exempt from the process-wording '
+                              'prohibitions in this prompt.', text)
+                self.assertIn('the fixed short-note provenance sentence above excepted', text)
+
     def test_prompt_uses_staged_runtime_for_linux_and_macos_pdf_builds(self):
         for kind in control.KINDS - {'daily'}:
             with self.subTest(kind=kind):

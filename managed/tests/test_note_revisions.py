@@ -119,6 +119,8 @@ class NoteRevisionTests(unittest.TestCase):
         self.assertEqual(inputs['note_sources'], [note_revisions.binding(old), note_revisions.binding(sent)])
         self.assertEqual(inputs['selected_inputs'], old['data']['result']['artifacts'] + sent['data']['result']['artifacts'])
         self.assertIn('Make no new claims', inputs['instructions'])
+        self.assertIn(note_revisions.OWN_UPSTREAM_CREDIT_INSTRUCTION, inputs['instructions'])
+        self.assertIn(note_revisions.OWN_UPSTREAM_CREDIT_INSTRUCTION, control.task_prompt(merge))
         self.assertEqual(self.tasks.get(stale['id'])['state'], 'held')
         self.assertIn(self.rid, self.tasks.get(stale['id'])['data']['reason'])
         self.assertIn(merge['id'], correspondence.linked_contacts(self.tasks.all(), self.root, self.cfg))

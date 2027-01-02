@@ -7,6 +7,11 @@ match the source and that any value/novelty claim is supported by literature.
 BOUNCE a note whose title or abstract presents a previously proved result as
 new, that restates a passed sibling note's results without citing it, or that
 labels a counterexample 'refuted-and-corrected' without a corrected statement.
+Also BOUNCE a short note that presents as new an answer the public trureturing
+repository or one of our published notes gave earlier (other than the upstream
+result and pinned Lean files the note itself presents), unless it credits that
+answer with its pinned file, declaration and date (or title, version, date and
+DOI) and states what the note adds.
 Use the research-paper-writing-rigor instructions for note quality. Every core
 claim needs a complete argument. Reuse existing results with attribution.
 

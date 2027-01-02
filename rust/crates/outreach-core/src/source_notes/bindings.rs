@@ -31,7 +31,26 @@ pub fn select(request: Request<'_>) -> Result<Value> {
     let mut entries = Vec::new();
     let mut pinned = BTreeSet::new();
     let mut skipped = request.skipped;
-    for link in array(&request.task["sources"]) {
+    let historical = firstcontact_sources(&request);
+    let converted = if request.task["kind"] == "reply" {
+        input_sources(&request.task["request"]["inputs"]["converted_firstcontact"])
+    } else {
+        Vec::new()
+    };
+    let mut related_notes = BTreeSet::new();
+    for (link, historical) in array(&request.task["sources"])
+        .iter()
+        .map(|link| (link, false))
+        .chain(converted.iter().chain(&historical).map(|link| (link, true)))
+    {
+        if !link.is_object() || !validation::nonempty(&link["task_id"]) {
+            validation::require(historical, "Malformed explicit note source")?;
+            skipped += 1;
+            continue;
+        }
+        if historical {
+            related_notes.insert(s(&link["task_id"]));
+        }
         let row = request
             .tasks
             .iter()
@@ -46,7 +65,7 @@ pub fn select(request: Request<'_>) -> Result<Value> {
             continue;
         }
         let key = (s(&link["task_id"]), s(&link["result_hash"]));
-        if !pinned.insert(key) {
+        if pinned.contains(&key) || (historical && pinned.iter().any(|(id, _)| *id == key.0)) {
             continue;
         }
         let reason = match row {
@@ -54,7 +73,9 @@ pub fn select(request: Request<'_>) -> Result<Value> {
             None => Some("source-missing"),
             Some(row) => match rejection(row) {
                 Err(_) => {
-                    skipped += 1;
+                    if !historical {
+                        skipped += 1;
+                    }
                     Some("source-malformed")
                 }
                 Ok(Some(reason)) => Some(reason),
@@ -62,6 +83,12 @@ pub fn select(request: Request<'_>) -> Result<Value> {
                 Ok(None) => None,
             },
         };
+        // Historical citations establish relevance, not an immutable request
+        // constraint. A revised exact-PASS head remains a normal candidate.
+        if historical && reason.is_some() {
+            continue;
+        }
+        pinned.insert(key);
         let mut entry = match (row, reason) {
             (Some(row), None) => entry(row, request.tasks)?,
             _ => object([
@@ -77,7 +104,7 @@ pub fn select(request: Request<'_>) -> Result<Value> {
     let mut notes = Vec::new();
     for row in request.tasks {
         if pinned.iter().any(|(id, _)| *id == s(&row["id"]))
-            || !related(row, request.task, &problems)
+            || !related(row, request.task, &problems, &related_notes)
         {
             continue;
         }
@@ -110,6 +137,56 @@ pub fn select(request: Request<'_>) -> Result<Value> {
     Ok(inventory)
 }
 
+fn input_sources(inputs: &Value) -> Vec<Value> {
+    let mut links = array(&inputs["note_sources"]).to_vec();
+    let pipeline = &inputs["pipeline"];
+    if validation::nonempty(&pipeline["note_task_id"]) {
+        links.push(object([
+            ("task_id", pipeline["note_task_id"].clone()),
+            ("result_hash", pipeline["note_result_hash"].clone()),
+        ]));
+    }
+    links
+}
+
+fn firstcontact_sources(request: &Request<'_>) -> Vec<Value> {
+    let mut links = Vec::new();
+    // Reply revisions and guard continuations retain their correspondent.
+    // Their automation parent can be a reply with no note links.
+    if request.task["kind"] != "reply" {
+        return links;
+    }
+    for row in request.tasks {
+        let inputs = &row["request"]["inputs"];
+        let receipt = &row["data"]["sent_receipt"];
+        // These are the Readback fields persisted after delivery/Sent
+        // reconciliation, including owner-sent drafts. State or an accepted
+        // send attempt alone does not establish delivery. Converted replies'
+        // owner_ids are thread participants, so only their owner can match.
+        if (row["kind"] != "firstcontact"
+            && !(row["kind"] == "reply" && inputs["converted_firstcontact"].is_object()))
+            || !validation::nonempty(&receipt["remote_id"])
+            || !validation::nonempty(&receipt["evidence_ref"])
+            || (row["owner"] != request.task["owner"]
+                && !(row["kind"] == "firstcontact"
+                    && array(&inputs["owner_ids"]).contains(&request.task["owner"])))
+        {
+            continue;
+        }
+        links.extend(input_sources(inputs));
+        links.extend_from_slice(array(&row["data"]["result"]["note_sources"]));
+        links.extend(input_sources(&inputs["converted_firstcontact"]));
+    }
+    // Keep explicit request-link order, but sort historical pins here rather
+    // than depending on the adapter's ledger projection order.
+    links.sort_by(|a, b| {
+        s(&a["task_id"])
+            .cmp(s(&b["task_id"]))
+            .then_with(|| s(&a["result_hash"]).cmp(s(&b["result_hash"])))
+    });
+    links
+}
+
 // Reuse the sibling input-ID relation, plus the publication/delivery IDs used
 // by managed.correspondence.problem_ids. No prose or source-title matching.
 fn problem_ids(row: &Value) -> BTreeSet<String> {
@@ -118,8 +195,14 @@ fn problem_ids(row: &Value) -> BTreeSet<String> {
     ids
 }
 
-fn related(row: &Value, task: &Value, problems: &BTreeSet<String>) -> bool {
-    row["owner"] == task["owner"]
+fn related(
+    row: &Value,
+    task: &Value,
+    problems: &BTreeSet<String>,
+    related_notes: &BTreeSet<&str>,
+) -> bool {
+    related_notes.contains(s(&row["id"]))
+        || row["owner"] == task["owner"]
         || (s(&row["owner"]).starts_with("result-")
             && array(&row["request"]["inputs"]["owner_ids"]).contains(&task["owner"]))
         || !problems.is_disjoint(&problem_ids(row))
@@ -246,6 +329,305 @@ mod tests {
             tasks: rows,
             skipped: 0,
         })
+    }
+
+    fn firstcontact(note: &Value) -> Value {
+        let mut row = parse(
+            r#"{"id":"firstcontact","kind":"firstcontact","owner":"contact-fixture",
+            "state":"verified","request":{"inputs":{"owner_ids":[],"pipeline":{}}},
+            "data":{"sent_receipt":{"remote_id":"sent-fixture","evidence_ref":"fixture:sent"}}}"#,
+        )
+        .unwrap();
+        row["request"]["inputs"]["pipeline"] = object([
+            ("note_task_id", note["id"].clone()),
+            ("note_result_hash", string(result_hash(note).unwrap())),
+        ]);
+        row
+    }
+
+    #[test]
+    fn sent_firstcontacts_pin_request_sources_and_pipeline_for_reply_successors() -> Result<()> {
+        let mut row = note("result-note", 1);
+        row["owner"] = "result-fixture".into();
+        row["request"]["inputs"]["owner_ids"] = Vec::<Value>::new().into();
+        let fc = firstcontact(&row);
+        let mut explicit = fc.clone();
+        explicit["id"] = "other-firstcontact".into();
+        explicit["request"]["inputs"] = object([(
+            "note_sources",
+            vec![object([
+                ("task_id", row["id"].clone()),
+                ("result_hash", string(result_hash(&row)?)),
+            ])]
+            .into(),
+        )]);
+        let task = parse(
+            r#"{"kind":"reply","owner":"contact-fixture","request":{"inputs":{
+            "automation_parent":{"task_id":"previous-reply","result_hash":"fixture-hold","purpose":"revision"}}},
+            "sources":[{"task_id":"previous-reply","result_hash":"fixture-hold","automation_parent":true}]}"#,
+        )?;
+        for rows in [
+            vec![row.clone(), fc.clone()],
+            vec![row.clone(), explicit.clone()],
+            vec![row.clone(), fc, explicit],
+        ] {
+            let selected = select(Request {
+                task: &task,
+                tasks: &rows,
+                skipped: 0,
+            })?;
+            assert_eq!(array(&selected["entries"]).len(), 1);
+            assert_eq!(selected["entries"][0]["task_id"], row["id"]);
+            assert_eq!(selected["entries"][0]["result_hash"], result_hash(&row)?);
+            assert_eq!(selected["entries"][0]["pinned"], true);
+            assert!(selected["entries"][0].get("reason").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_cc_never_substitutes_for_reply_correspondent() -> Result<()> {
+        let mut p1 = note("note-p1", 1);
+        p1["owner"] = "result-p1".into();
+        let mut p2 = note("note-p2", 2);
+        p2["owner"] = "result-p2".into();
+        let mut fc1 = firstcontact(&p1);
+        fc1["id"] = "fc-1".into();
+        fc1["owner"] = "contact-a".into();
+        fc1["request"]["inputs"]["owner_ids"] = vec!["contact-a", "contact-b"].into();
+        let mut fc2 = firstcontact(&p2);
+        fc2["id"] = "fc-2".into();
+        fc2["owner"] = "contact-c".into();
+        fc2["request"]["inputs"]["owner_ids"] = vec!["contact-b", "contact-c"].into();
+        let task = parse(
+            r#"{"kind":"reply","owner":"contact-c","request":{"inputs":{
+            "owner_ids":["contact-b","contact-c"]}},
+            "data":{"thread_inputs":{"owner_ids":["contact-b","contact-c"]}}}"#,
+        )?;
+        let selected = select(Request {
+            task: &task,
+            tasks: &[p1, p2, fc1, fc2],
+            skipped: 0,
+        })?;
+        assert_eq!(array(&selected["entries"]).len(), 1);
+        assert_eq!(selected["entries"][0]["task_id"], "note-p2");
+        assert_eq!(selected["entries"][0]["pinned"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn firstcontact_matches_recipient_owner_only_and_never_registry_threads() -> Result<()> {
+        let mut row = note("result-note", 1);
+        row["owner"] = "result-fixture".into();
+        let mut fc = firstcontact(&row);
+        fc["data"]["draft_receipt"]["conversationId"] = "registry-fixture".into();
+        let mut task = parse(
+            r#"{"kind":"reply","owner":"other-contact","request":{"inputs":{
+            "owner_ids":["contact-fixture"],"thread_id":"registry-fixture",
+            "thread_ref":{"thread_id":"registry-fixture"},"thread_record":{"id":"registry-fixture"}}},
+            "data":{"thread_inputs":{"owner_ids":["contact-fixture"],"thread_id":"registry-fixture"}}}"#,
+        )?;
+        let selected = select(Request {
+            task: &task,
+            tasks: &[row.clone(), fc.clone()],
+            skipped: 0,
+        })?;
+        assert!(array(&selected["entries"]).is_empty());
+        fc["request"]["inputs"]["owner_ids"] = vec!["other-contact"].into();
+        let selected = select(Request {
+            task: &task,
+            tasks: &[row.clone(), fc.clone()],
+            skipped: 0,
+        })?;
+        assert_eq!(selected["entries"][0]["pinned"], true);
+        for kind in ["firstcontact", "mathesis"] {
+            task["kind"] = kind.into();
+            let selected = select(Request {
+                task: &task,
+                tasks: &[row.clone(), fc.clone()],
+                skipped: 0,
+            })?;
+            assert!(array(&selected["entries"]).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn historical_hash_pins_only_unchanged_heads_and_revised_passes_remain_related() -> Result<()> {
+        for owner in ["contact-fixture", "result-fixture"] {
+            let mut row = note("note", 1);
+            row["owner"] = owner.into();
+            let fc = firstcontact(&row);
+            let selected = inventory(&[row.clone(), fc.clone()])?;
+            assert_eq!(selected["entries"][0]["pinned"], true);
+            row["data"]["result"]["headline"] = "Revised synthetic result".into();
+            row["data"]["review"]["binding"]["result_hash"] = string(result_hash(&row)?);
+            let selected = inventory(&[row.clone(), fc])?;
+            assert_eq!(array(&selected["entries"]).len(), 1);
+            assert_eq!(selected["entries"][0]["result_hash"], result_hash(&row)?);
+            assert!(selected["entries"][0].get("pinned").is_none());
+            assert!(selected["entries"][0].get("reason").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sent_conversion_matches_owner_without_broadening_to_thread_participants() -> Result<()> {
+        let mut row = note("result-note", 1);
+        row["owner"] = "result-fixture".into();
+        let mut converted = firstcontact(&row);
+        converted["kind"] = "reply".into();
+        converted["request"]["inputs"] = object([
+            ("owner_ids", vec!["contact-fixture", "other-contact"].into()),
+            (
+                "converted_firstcontact",
+                converted["request"]["inputs"].clone(),
+            ),
+        ]);
+        for owner in ["contact-fixture", "other-contact"] {
+            let task = object([("kind", "reply".into()), ("owner", owner.into())]);
+            let selected = select(Request {
+                task: &task,
+                tasks: &[row.clone(), converted.clone()],
+                skipped: 0,
+            })?;
+            if owner == "contact-fixture" {
+                assert_eq!(array(&selected["entries"]).len(), 1);
+                assert_eq!(selected["entries"][0]["pinned"], true);
+            } else {
+                assert!(array(&selected["entries"]).is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_conversion_keeps_unchanged_pin_and_revised_eligible_head() -> Result<()> {
+        for owner in ["contact-fixture", "result-fixture"] {
+            for pipeline in [true, false] {
+                let mut row = note("note", 1);
+                row["owner"] = owner.into();
+                let fc = firstcontact(&row);
+                let links = if pipeline {
+                    fc["request"]["inputs"].clone()
+                } else {
+                    object([(
+                        "note_sources",
+                        input_sources(&fc["request"]["inputs"]).into(),
+                    )])
+                };
+                let task = object([
+                    ("kind", "reply".into()),
+                    ("owner", "contact-fixture".into()),
+                    (
+                        "request",
+                        object([("inputs", object([("converted_firstcontact", links)]))]),
+                    ),
+                ]);
+                let inventory = |row| {
+                    select(Request {
+                        task: &task,
+                        tasks: &[row],
+                        skipped: 0,
+                    })
+                };
+                let selected = inventory(row.clone())?;
+                assert_eq!(array(&selected["entries"]).len(), 1);
+                assert_eq!(selected["entries"][0]["pinned"], true);
+                assert!(selected["entries"][0].get("reason").is_none());
+                row["data"]["result"]["headline"] = "Revised synthetic result".into();
+                row["data"]["review"]["binding"]["result_hash"] = string(result_hash(&row)?);
+                let selected = inventory(row.clone())?;
+                assert_eq!(array(&selected["entries"]).len(), 1);
+                assert_eq!(selected["entries"][0]["result_hash"], result_hash(&row)?);
+                assert!(selected["entries"][0].get("pinned").is_none());
+                assert!(selected["entries"][0].get("reason").is_none());
+                row["data"]["review"]["binding"]["result_hash"] = "stale-review".into();
+                assert!(array(&inventory(row.clone())?["entries"]).is_empty());
+                row["data"]["review"]["binding"]["result_hash"] = string(result_hash(&row)?);
+                row["state"] = "superseded".into();
+                assert!(array(&inventory(row)?["entries"]).is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cited_result_and_converted_firstcontacts_survive_bad_links_and_projection_order()
+    -> Result<()> {
+        let mut rows = Vec::new();
+        for id in ["note-z", "note-a"] {
+            let mut row = note(id, 1);
+            row["owner"] = "result-fixture".into();
+            let mut fc = firstcontact(&row);
+            fc["id"] = string(format!("fc-{id}"));
+            let links = vec![
+                Value::Null,
+                17.into(),
+                object([
+                    ("task_id", row["id"].clone()),
+                    ("result_hash", string(result_hash(&row)?)),
+                ]),
+            ];
+            fc["request"]["inputs"] = object([]);
+            if id == "note-z" {
+                fc["data"]["result"]["note_sources"] = links.into();
+            } else {
+                fc["kind"] = "reply".into();
+                fc["request"]["inputs"]["converted_firstcontact"]["note_sources"] = links.into();
+            }
+            rows.extend([row, fc]);
+        }
+        let selected = inventory(&rows)?;
+        rows.reverse();
+        assert_eq!(canonical(&selected)?, canonical(&inventory(&rows)?)?);
+        assert_eq!(selected["entries"][0]["task_id"], "note-a");
+        assert_eq!(selected["entries"][1]["task_id"], "note-z");
+        assert_eq!(selected["omitted"], 4);
+        assert_eq!(selected["skipped"], 4);
+        Ok(())
+    }
+
+    #[test]
+    fn sent_firstcontact_candidates_preserve_delivery_and_note_eligibility_gates() -> Result<()> {
+        let mut row = note("result-note", 1);
+        row["owner"] = "result-fixture".into();
+        let fc = firstcontact(&row);
+        for state in ["queued", "failed", "verified", "owner-draft"] {
+            let mut unsent = fc.clone();
+            unsent["state"] = state.into();
+            unsent["data"]["sent_receipt"] = Value::Null;
+            assert!(array(&inventory(&[row.clone(), unsent])?["entries"]).is_empty());
+        }
+        for (path, value, reason) in [
+            (
+                vec!["data", "review", "binding", "result_hash"],
+                "different-result".into(),
+                "review-not-current-pass",
+            ),
+            (vec!["state"], "superseded".into(), "state-not-eligible"),
+            (
+                vec!["request", "inputs", "note_round"],
+                "draft".into(),
+                "kind-or-round-not-eligible",
+            ),
+        ] {
+            let mut ineligible = row.clone();
+            let mut target = &mut ineligible;
+            for key in path {
+                target = &mut target[key];
+            }
+            *target = value;
+            let selected = inventory(&[ineligible, fc.clone()])?;
+            assert!(array(&selected["entries"]).is_empty(), "{reason}");
+        }
+        let mut stale = fc.clone();
+        stale["request"]["inputs"]["pipeline"]["note_result_hash"] = "different-result".into();
+        let selected = inventory(&[row, stale])?;
+        assert_eq!(array(&selected["entries"]).len(), 1);
+        assert!(selected["entries"][0].get("pinned").is_none());
+        assert!(selected["entries"][0].get("reason").is_none());
+        Ok(())
     }
 
     #[test]

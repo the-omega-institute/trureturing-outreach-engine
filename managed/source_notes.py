@@ -130,8 +130,25 @@ def _note_bindings(tasks, task_id):
     def fields(value, keys):
         return {key: value[key] for key in keys if key in value} if isinstance(value, dict) else {}
 
+    def note_inputs(inputs):
+        def links(value):
+            # Retain a countable marker for bad elements without projecting
+            # arbitrary strings or other private content to the native port.
+            return [fields(link, ('task_id', 'result_hash')) if isinstance(link, dict) else None
+                    for link in value] if isinstance(value, list) else []
+
+        return {**fields(inputs, ('owner_ids',)),
+                'note_sources': links(inputs.get('note_sources')),
+                'pipeline': fields(inputs.get('pipeline'), ('note_task_id', 'note_result_hash'))}
+
     ids = ('result_id', 'problem_id', 'id', 'result_ids', 'problem_ids')
-    task = tasks.db.execute("""SELECT id,kind,owner,request,
+    task = tasks.db.execute("""SELECT id,kind,owner,
+        CASE WHEN kind='reply' THEN json_remove(request,'$.inputs.converted_firstcontact')
+             ELSE request END AS request,
+        CASE WHEN kind='reply' AND json_type(request,'$.inputs.converted_firstcontact')='object'
+             THEN json_object('pipeline', json_extract(request,'$.inputs.converted_firstcontact.pipeline'),
+                              'note_sources', json_extract(request,'$.inputs.converted_firstcontact.note_sources'))
+             END AS converted_inputs,
         CASE WHEN json_valid(data) THEN data -> '$.result.note_sources' END AS result_sources
         FROM tasks WHERE id=?""", (task_id,)).fetchone()
     require(task is not None, 'Missing note bindings task')
@@ -139,6 +156,8 @@ def _note_bindings(tasks, task_id):
                'request': json.loads(task['request']),
                'data': {'result': {'note_sources': json.loads(task['result_sources'])
                                   if task['result_sources'] is not None else []}}}
+    if task['converted_inputs'] is not None:
+        current['request']['inputs']['converted_firstcontact'] = json.loads(task['converted_inputs'])
 
     def sources(row):
         parent = row['request']['inputs'].get('automation_parent')
@@ -225,8 +244,53 @@ def _note_bindings(tasks, task_id):
             skipped += 1
             if item['kind'] == 'shortnote':
                 skipped_ids.append(item['id'])
+    # Filter by the reply correspondent before reading any first-contact data.
+    # owner_ids on a first contact are its registered recipients; reply thread
+    # participant lists cannot establish that this correspondent received it.
+    if current['kind'] == 'reply':
+        for item in tasks.db.execute("""
+                WITH candidates AS MATERIALIZED (
+                    SELECT id FROM tasks
+                    WHERE (kind='reply' AND owner=:owner AND
+                        json_type(CASE WHEN json_valid(request) THEN request END,
+                                  '$.inputs.converted_firstcontact')='object')
+                       OR (kind='firstcontact' AND (owner=:owner OR EXISTS (
+                          SELECT 1 FROM json_each(CASE WHEN json_valid(request) THEN request END,
+                                                  '$.inputs.owner_ids')
+                          WHERE type='text' AND value=:owner))))
+                SELECT id,kind,owner,
+                       json_object('owner_ids', json_extract(request,'$.inputs.owner_ids'),
+                           'note_sources', json_extract(request,'$.inputs.note_sources'),
+                           'pipeline', json_extract(request,'$.inputs.pipeline'),
+                           'converted_firstcontact',
+                               CASE WHEN json_type(request,'$.inputs.converted_firstcontact')='object'
+                                    THEN json_object(
+                                        'pipeline', json_extract(request,'$.inputs.converted_firstcontact.pipeline'),
+                                        'note_sources', json_extract(request,'$.inputs.converted_firstcontact.note_sources'))
+                                    END) AS inputs,
+                       json_object('sent_receipt', json_object(
+                               'remote_id', json_extract(data,'$.sent_receipt.remote_id'),
+                               'evidence_ref', json_extract(data,'$.sent_receipt.evidence_ref')),
+                           'result', json_object('note_sources', json_extract(data,'$.result.note_sources'))) AS evidence
+                FROM (SELECT id,kind,owner,
+                             CASE WHEN json_valid(request) THEN request END AS request,
+                             CASE WHEN json_valid(data) THEN data END AS data
+                      FROM tasks JOIN candidates USING(id))""", {'owner': current['owner']}):
+            inputs = json.loads(item['inputs'])
+            evidence = json.loads(item['evidence'])
+            rows.append({**{key: item[key] for key in ('id', 'kind', 'owner')},
+                         'request': {'inputs': {**note_inputs(inputs),
+                             'converted_firstcontact': note_inputs(inputs['converted_firstcontact'])
+                                 if isinstance(inputs['converted_firstcontact'], dict) else None}},
+                         'data': {'sent_receipt': evidence['sent_receipt'],
+                                  'result': note_inputs(evidence['result'])}})
+    projected_current = shortnote_request_row(current)
+    converted = current['request']['inputs'].get('converted_firstcontact')
+    if current['kind'] == 'reply' and isinstance(converted, dict):
+        projected_current['request']['inputs']['converted_firstcontact'] = note_inputs(converted)
     inventory = call_native({'schema': 'outreach.note-bindings.v1',
-                             'task': {**shortnote_request_row(current), 'sources': current_sources,
+                             'task': {**projected_current,
+                                      'sources': current_sources,
                                       'malformed_source_ids': skipped_ids},
                              'tasks': rows, 'skipped': skipped},
                             program='outreach-creation-recovery', label='Note bindings')

@@ -29,6 +29,19 @@ LOCATOR_INSTRUCTION = (
     "Cite theorem, lemma, remark, figure, equation and page numbers as printed in the PDF of the "
     "cited version; arXiv's HTML rendering numbers proofs and equations differently."
 )
+OWN_UPSTREAM_CREDIT_INSTRUCTION = (
+    'In a short note, before claiming an answer as new, search the public upstream repository '
+    'the-omega-institute/trureturing at a pinned revision (filter its file tree, Lean files and Blueprint '
+    "digests locally or read through the GitHub contents API by the source paper's title, problem or "
+    "question number and the source author's surname; never put a personal name into an outside search "
+    'engine) and our own published notes for an earlier answer to the same question or a special case, '
+    'other than the upstream result and pinned Lean files this note presents. When one exists, credit it '
+    'where the note uses it and in the prior-work paragraph: a trureturing answer by its pinned public '
+    '.lean file link, declaration name and the date it first appeared upstream; a published note of ours '
+    'by exact title, version, date and DOI, as for sibling notes. State precisely what this note adds. '
+    'Such earlier answers of ours are not third-party prior work: keep them out of the structured '
+    'prior_work_check and out of the title.'
+)
 ATTRIBUTION_INSTRUCTION = (
     "Credit each result, formula, construction and lemma the note does not prove itself to its "
     "original source at the place where the note uses it; standard textbook facts need no "
@@ -37,7 +50,7 @@ ATTRIBUTION_INSTRUCTION = (
     "other public project documents the same way, never internal issues, pull requests or "
     "provenance pages. The title, abstract and metadata.json summary must not present earlier "
     "results as the note's own. Copy source titles exactly, and describe an untitled document "
-    "without inventing a title."
+    f"without inventing a title. {OWN_UPSTREAM_CREDIT_INSTRUCTION}"
 )
 PROBLEM_STATEMENT_INSTRUCTION = (
     "Before answering each problem listed in metadata.json problem_ids, state it in the note: "

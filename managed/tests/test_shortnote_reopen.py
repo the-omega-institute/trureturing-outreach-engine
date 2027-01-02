@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from managed import automation, control, delivery, shortnote_reopen
+from managed import automation, control, delivery, note_revisions, shortnote_reopen
 from managed.queue import Queue, canonical, digest
 from managed.tests.fixture_config import test_config
 from managed.tests.test_tasks import Releases, request, use_fixture_workflow_revisions
@@ -159,6 +159,7 @@ class ShortnoteReopenTests(unittest.TestCase):
                          'Operator request\n2. ' + REASON + '\n\nReview\n' + original['reason'])
         self.assertNotIn('operator_reason', inputs['review_feedback'])
         self.assertEqual(automation.parent_gate(child['request'], tasks), [parent])
+        self.assertIn(note_revisions.OWN_UPSTREAM_CREDIT_INSTRUCTION, control.task_prompt(child))
         second = self.bounce(tasks, child, '2. Correct the cross-reference.')
         shortnote_reopen.ingest(ledger, value, KEY)
         tick()

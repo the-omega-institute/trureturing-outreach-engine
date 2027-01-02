@@ -244,8 +244,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
+    // The ledger-only sibling projection includes previous-round source text.
+    // Match the adapter's existing 224 MiB transport bound for this schema only;
+    // other recovery schemas retain their smaller admission bounds.
+    if request["schema"] == outreach_core::source_notes::siblings::SCHEMA {
+        let response = outreach_core::source_notes::siblings::resolve(&request)?;
+        println!("{}", dumps(&response, SerializeOptions::default())?);
+        return Ok(());
+    }
     if raw.len() > 32 * 1024 * 1024 {
         return Err("recovery input exceeds bound".into());
+    }
+    if request["schema"] == outreach_core::source_notes::siblings::PROMPT_SCHEMA {
+        let response = outreach_core::source_notes::siblings::prompt(
+            &request["inventory"],
+            &request["original_scope"],
+        )?;
+        println!(
+            "{}",
+            dumps(
+                &outreach_core::string(response),
+                SerializeOptions::default()
+            )?
+        );
+        return Ok(());
     }
     if request["schema"] == "outreach.firstcontact-rederive.v1" {
         let response = outreach_core::ingest::firstcontact_rederive(
@@ -303,11 +325,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if request["schema"] == outreach_core::source_notes::bindings::SCHEMA {
         let response = outreach_core::source_notes::bindings::resolve(&request)?;
         println!("{}", outreach_canon::canonical(&response)?);
-        return Ok(());
-    }
-    if request["schema"] == outreach_core::source_notes::siblings::SCHEMA {
-        let response = outreach_core::source_notes::siblings::resolve(&request)?;
-        println!("{}", dumps(&response, SerializeOptions::default())?);
         return Ok(());
     }
     if request["schema"] == outreach_core::source_notes::siblings::REQUEST_SCHEMA {

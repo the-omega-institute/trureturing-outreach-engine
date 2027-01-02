@@ -45,6 +45,114 @@ fn note_bindings_port_matches_core_canonical_bytes() {
 }
 
 #[test]
+fn large_sibling_ledger_matches_core_without_relaxing_other_schema_bounds() {
+    let mut request = parse(r#"{"schema":"outreach.sibling-inventory.v1","task_id":"current","tasks":[{"id":"current","kind":"shortnote","request":{"inputs":{"result_id":"current","previous_result":{"report":"Source arXiv:2601.00001."}}}}]}"#).unwrap();
+    let report = format!(
+        "Source arXiv:2601.00002. {}",
+        "Synthetic later reference to arXiv:2601.00001. ".repeat(400)
+    );
+    for n in 0..2048 {
+        let mut row = request["tasks"][0].clone();
+        row["id"] = format!("synthetic-note-{n}").into();
+        row["request"]["inputs"] = outreach_core::object([("result_id", row["id"].clone())]);
+        row["data"] = outreach_core::object([(
+            "result",
+            outreach_core::object([("report", report.clone().into())]),
+        )]);
+        request["tasks"].as_array_mut().unwrap().push(row);
+    }
+    let expected = outreach_core::source_notes::siblings::resolve(&request).unwrap();
+    assert!(expected["entries"].as_array().unwrap().is_empty());
+    for sibling_schema in [true, false] {
+        request["schema"] = if sibling_schema {
+            "outreach.sibling-inventory.v1"
+        } else {
+            "outreach.shortnote-siblings.v1"
+        }
+        .into();
+        let raw = canonical(&request).unwrap();
+        assert!(raw.len() > 32 * 1024 * 1024);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_outreach-creation-recovery"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), sibling_schema);
+        if sibling_schema {
+            assert_eq!(
+                parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap(),
+                expected
+            );
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn sibling_inventory_handles_a_source_free_chain_below_dispatch_timeout() {
+    let mut input = parse(r#"{"schema":"outreach.sibling-inventory.v1","task_id":"current","tasks":[{"id":"current","kind":"shortnote","request":{"inputs":{"result_id":"current","source_arxiv":"2601.00001"}}}]}"#).unwrap();
+    for n in 0..2400 {
+        input["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .push(outreach_core::object([
+                ("id", format!("synthetic-{n}").into()),
+                ("kind", "shortnote".into()),
+                ("state", "round-complete".into()),
+                (
+                    "request",
+                    outreach_core::object([(
+                        "inputs",
+                        outreach_core::object([("result_id", format!("question-{n}").into())]),
+                    )]),
+                ),
+                (
+                    "parents",
+                    Value::Array(if n == 0 {
+                        vec![]
+                    } else {
+                        vec![format!("synthetic-{}", n - 1).into()]
+                    }),
+                ),
+            ]));
+    }
+    let raw = canonical(&input).unwrap();
+    let started = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_outreach-creation-recovery"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let inventory = parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    assert_eq!(inventory["scope"], "same source and input IDs");
+    assert!(inventory["entries"].as_array().unwrap().is_empty());
+    assert_eq!(inventory["omitted"], 0);
+    assert!(
+        started.elapsed().as_secs_f64() < 10.0,
+        "long-chain helper exceeded ten seconds"
+    );
+}
+
+#[test]
 fn new_recovery_schemas_enforce_the_existing_input_bound() {
     for request in [
         r#"{"schema":"outreach.zenodo-windows.v1"}"#,

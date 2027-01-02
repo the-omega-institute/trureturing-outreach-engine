@@ -29,6 +29,22 @@ or `IndexMap`/`IndexSet` when those dependencies are introduced.
 Release attachment-input and private contact-table implementations are described
 below. No scheduled entry point instantiates them in this slice.
 
+The short-note sibling inventory is a read-only ledger projection. Its scopes are
+`same source and input IDs` for explicit request coordinates, `derived source and
+input IDs` for headline/report or ancestor evidence, `input IDs only` when no
+source is available, and `unavailable` on projection failure. Derived scope can
+supply public citations, but preserves the conservative ownership rule: unlisted
+questions belong to another note. Only explicit full scope with zero omissions
+can establish that an unlisted question is unowned. Entries are capped after
+collapsing result lines to their heads and merging their public delivery; omissions
+count lines, including skipped or unreadable rounds grouped by recoverable line
+identity. Heads are chosen among live members using continuation and parent
+links, then ledger physical order; task update counters do not order rounds.
+Superseded history does not block replaceability, and public deliveries survive
+retirement of every note round. Entries outside the source match retain only
+overlapping problems and the existing anonymous coverage shape. Offloaded
+inventories use the original scope for citation instructions.
+
 ## Run
 
 From `rust/`:

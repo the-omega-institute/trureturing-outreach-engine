@@ -452,7 +452,9 @@ mod tests {
         input["task_id"] = "mine".into();
         input["covered"]["fixture"] = Value::Array(vec!["mine".into()]);
         let snapshot = siblings::resolve(&input)?;
-        assert_eq!(array(&snapshot["entries"]).len(), 2);
+        assert_eq!(array(&snapshot["entries"]).len(), 1);
+        assert_eq!(snapshot["entries"][0]["task_id_prefix"], "owner");
+        assert_eq!(snapshot["entries"][0]["state"], "running");
         assert!(
             array(&snapshot["entries"])
                 .iter()

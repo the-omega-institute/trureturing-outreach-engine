@@ -5,8 +5,39 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+mod evidence;
+mod lines;
+
 pub const SCHEMA: &str = "outreach.sibling-inventory.v1";
 pub const REQUEST_SCHEMA: &str = "outreach.shortnote-siblings.v1";
+pub const PROMPT_SCHEMA: &str = "outreach.sibling-inventory-prompt.v1";
+pub const CITATION_INSTRUCTION: &str = "A published entry is our own earlier public note on the same source; when this note uses, extends or re-proves any of its results, cite it in the bibliography at the point of use by its exact title, version and date, using the entry's doi or else its public url, and do not present those results as new.";
+
+/// Dispatch context applies even to immutable requests carrying older wording.
+pub fn prompt(inventory: &Value, original_scope: &Value) -> Result<String> {
+    let scope = original_scope
+        .as_str()
+        .unwrap_or_else(|| s(&inventory["scope"]));
+    let rule = if matches!(
+        scope,
+        "same source and input IDs" | "derived source and input IDs"
+    ) {
+        CITATION_INSTRUCTION
+    } else if inventory["offloaded"] == true && scope.is_empty() {
+        "Read the offloaded inventory's scope. For 'same source and input IDs' or 'derived source and input IDs', apply the published-entry citation rule below."
+    } else {
+        "This inventory does not establish a shared source. Use public published links for entries you cite; the general attribution requirements still apply."
+    };
+    let deferred = if inventory["offloaded"] == true && scope.is_empty() {
+        format!("\n{CITATION_INSTRUCTION}")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "\nCOORDINATOR-RESOLVED SIBLING INVENTORY (read-only ledger snapshot; request remains immutable):\n{}\nCURRENT SIBLING CITATION RULE (replaces only older sibling-citation wording; general attribution requirements still apply):\n{rule}{deferred}\nIf scope is not 'same source and input IDs' or omitted > 0, treat unlisted same-source problems as owned by another note. This includes 'derived source and input IDs', 'input IDs only' and 'unavailable'.\n",
+        outreach_canon::canonical(inventory)?
+    ))
+}
 const LIMIT: usize = 24;
 const REQUEST_LIMIT: usize = 30;
 const REQUEST_PROBLEM_LIMIT: usize = 20;
@@ -118,8 +149,8 @@ pub fn request_notes(input: &Value) -> Value {
     )
 }
 
-// Match whole identifiers in posing-source fields only. Declaration namespaces,
-// slug prefixes, contact records and references in prose are not paper keys.
+// Explicit posing-source fields accept whole identifiers only. Prose fallback
+// has a separate, restricted ledger-evidence contract in evidence.rs.
 fn coordinate(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -133,7 +164,10 @@ fn coordinate(raw: &str) -> Option<String> {
         .unwrap()
     });
     static DOI: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?(10\.[0-9]{4,9}/\S+)$").unwrap()
+        Regex::new(r"^(?:doi:\s*|(?:https?://)?(?:dx\.)?doi\.org/)?(10\.[0-9]{4,9}/\S+)$").unwrap()
+    });
+    static OEIS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:https?://)?(?:www\.)?oeis\.org/)?(a[0-9]{6})/?$").unwrap()
     });
     let raw = raw.trim().to_ascii_lowercase();
     let raw = if [
@@ -153,6 +187,9 @@ fn coordinate(raw: &str) -> Option<String> {
     if let Some(m) = ARXIV.captures(raw) {
         return Some(format!("arxiv:{}", &m[1]));
     }
+    if let Some(m) = OEIS.captures(raw) {
+        return Some(format!("oeis:{}", m[1].to_ascii_uppercase()));
+    }
     let doi = DOI.captures(raw)?;
     if let Some(id) = doi[1].strip_prefix("10.48550/arxiv.")
         && let Some(m) = ARXIV.captures(id)
@@ -162,7 +199,11 @@ fn coordinate(raw: &str) -> Option<String> {
     Some(format!("doi:{}", &doi[1]))
 }
 
-fn keys(row: &Value, sources: &Value) -> BTreeSet<String> {
+fn source_coordinate(raw: &str) -> Option<String> {
+    coordinate(raw).filter(|key| !key.starts_with("doi:10.5281/zenodo."))
+}
+
+fn request_keys(row: &Value, sources: &Value) -> BTreeSet<String> {
     let i = &row["request"]["inputs"];
     let mut keys = BTreeSet::new();
     fn collect(keys: &mut BTreeSet<String>, record: &Value) {
@@ -170,20 +211,22 @@ fn keys(row: &Value, sources: &Value) -> BTreeSet<String> {
             if source.is_null() {
                 continue;
             }
-            if let Some(key) = coordinate(s(source)) {
+            if let Some(key) = source_coordinate(s(source)) {
                 keys.insert(key);
             }
             for field in [
                 "arxiv",
                 "arxiv_id",
                 "source_arxiv",
+                "oeis",
+                "oeis_id",
                 "doi",
                 "source_doi",
                 "posing_source_url",
                 "source_url",
                 "url",
             ] {
-                if let Some(key) = coordinate(s(&source[field])) {
+                if let Some(key) = source_coordinate(s(&source[field])) {
                     keys.insert(key);
                 }
             }
@@ -305,9 +348,11 @@ fn public_id(record: &Value) -> Option<String> {
     {
         return Some(id.to_owned());
     }
-    let doi = s(&record["doi"]);
-    if doi.starts_with("10.") && coordinate(doi).is_some() {
-        return Some(format!("https://doi.org/{doi}"));
+    for key in ["version_doi", "doi", "concept_doi", "conceptdoi"] {
+        let doi = s(&record[key]);
+        if doi.starts_with("10.") && coordinate(doi).is_some() {
+            return Some(format!("https://doi.org/{doi}"));
+        }
     }
     let url = crate::prior_work_evidence::public_url(&record["url"], "");
     let authority = url.split_once("://")?.1.split('/').next()?;
@@ -368,16 +413,19 @@ pub fn resolve(input: &Value) -> Result<Value> {
         }
     }
     let own = lineage(rows, current);
-    let source = keys(current, &input["posing"]);
+    let sources = evidence::Sources::new(rows, &input["posing"]);
+    let source = sources.keys(current);
     let own_ids = own_problem_ids(current);
+    let lines = lines::Lines::new(rows, array(&input["skipped_tasks"]));
+    let published_retired = lines.published_retired();
     let mut ids = own_ids.clone();
     let mut siblings = BTreeSet::new();
     for row in rows {
         if row["kind"] == "shortnote"
-            && row["state"] != "superseded"
+            && (row["state"] != "superseded" || published_retired.contains(s(&row["id"])))
             && !own.contains(s(&row["id"]))
             && !source.is_empty()
-            && !source.is_disjoint(&keys(row, &input["posing"]))
+            && !source.is_disjoint(&sources.keys(row))
         {
             siblings.insert(s(&row["id"]));
             if !result_id(row).is_empty() {
@@ -394,8 +442,25 @@ pub fn resolve(input: &Value) -> Result<Value> {
             );
         }
     }
+    let replaceable: BTreeMap<_, _> = rows
+        .iter()
+        .map(|row| {
+            (
+                s(&row["id"]),
+                row["replaceable"] == true
+                    && drafts.disposable(row)
+                    && !protected.contains(result_id(row)),
+            )
+        })
+        .collect();
     let mut entries = Vec::new();
-    let mut skipped = input["skipped"].as_u64().unwrap_or_default();
+    // Legacy inputs can supply a count of unknown lines; current projections
+    // retain recoverable task IDs so omissions and the cap share line units.
+    let unknown_lines = input["skipped"].as_u64().unwrap_or_default();
+    let mut skipped: BTreeSet<_> = array(&input["skipped_tasks"])
+        .iter()
+        .map(|r| s(&r["id"]))
+        .collect();
     for row in rows {
         let id = s(&row["id"]);
         if own.contains(id) || row["state"] == "superseded" {
@@ -434,7 +499,7 @@ pub fn resolve(input: &Value) -> Result<Value> {
         covered.retain(|p| !own_ids.contains(p) && (siblings.contains(id) || ids.contains(p)));
         if !sibling && covered.is_empty() {
             if row["minimal"] == true {
-                skipped = skipped.saturating_add(1);
+                skipped.insert(id);
             }
             continue;
         }
@@ -458,42 +523,39 @@ pub fn resolve(input: &Value) -> Result<Value> {
             if let Some(public) = public.filter(|_| !covered.is_disjoint(&published)) {
                 entry["published"] = true.into();
                 entry["note_id"] = string(public);
+                for (key, value) in
+                    evidence::citation(publication, delivery, s(&input["mathesis_base_url"]))
+                {
+                    entry[key] = value;
+                }
             }
         }
-        let priority = if !covered.is_empty() {
-            0
-        } else if matches!(
-            s(&row["state"]),
-            "awaiting-review"
-                | "revising"
-                | "round-complete"
-                | "approved"
-                | "handoff-ready"
-                | "verified"
-                | "bounced"
-        ) {
-            1
-        } else if row["state"] == "queued" {
-            3
-        } else {
-            2
-        };
-        entries.push(((priority, rid, id), entry));
+        entries.push((row, entry));
     }
-    entries.sort_by_key(|(key, _)| *key);
-    let omitted = skipped.saturating_add(entries.len().saturating_sub(LIMIT) as u64);
+    let (entries, omitted, skipped_lines) = lines.collapse(
+        entries,
+        &own,
+        &own_ids,
+        &replaceable,
+        (&siblings, &ids),
+        &skipped,
+    );
+    let omitted = unknown_lines.saturating_add(omitted);
+    let skipped = unknown_lines.saturating_add(skipped_lines);
     let mut inventory = object([
         (
             "scope",
             string(if source.is_empty() {
                 "input IDs only"
+            } else if request_keys(current, &Value::Null).is_empty() {
+                "derived source and input IDs"
             } else {
                 "same source and input IDs"
             }),
         ),
         (
             "entries",
-            Value::Array(entries.into_iter().take(LIMIT).map(|(_, e)| e).collect()),
+            Value::Array(entries.into_iter().take(LIMIT).collect()),
         ),
         ("omitted", omitted.into()),
     ]);
@@ -532,6 +594,61 @@ mod tests {
             ("task_id", string(current)),
             ("tasks", Value::Array(rows)),
         ]))
+    }
+
+    #[test]
+    // Forward-looking DOI evidence; the production ledger currently has none.
+    fn pipeline_round_discovers_same_source_and_public_citation() -> Result<()> {
+        let pipeline_note = |id: &str, parents: &[&str]| {
+            let mut row = note(id, parents);
+            row["request"]["inputs"] = object([("result", object([("id", string(id))]))]);
+            row
+        };
+        let current = pipeline_note("current", &["draft"]);
+        let mut draft = pipeline_note("draft", &[]);
+        draft["data"]["result"] = object([("report", "Source arXiv:2601.00001v2.".into())]);
+        let mut sibling = pipeline_note("sibling", &[]);
+        sibling["data"]["result"] = object([("headline", "Source arXiv:2601.00001v1".into())]);
+        sibling["publication"] = object([
+            ("phase", "published".into()),
+            ("problem_ids", Value::Array(vec!["sibling".into()])),
+            ("title", "Synthetic earlier note".into()),
+            ("revision", 2.into()),
+            ("version_date", "2026-12-01".into()),
+            ("doi", "10.9999/synthetic-v2".into()),
+            ("concept_doi", "10.9999/synthetic".into()),
+            ("correspondence", "private sentinel".into()),
+            ("review", "private sentinel".into()),
+        ]);
+        let inv = inventory("current", vec![current, draft, sibling])?;
+        assert_eq!(inv["scope"], "derived source and input IDs");
+        assert_eq!(
+            array(&inv["entries"]),
+            [object([
+                ("task_id_prefix", "sibling".into()),
+                ("result_id", "sibling".into()),
+                ("state", "queued".into()),
+                ("replaceable", false.into()),
+                ("problem_ids", Value::Array(vec!["sibling".into()])),
+                ("published", true.into()),
+                ("note_id", "https://doi.org/10.9999/synthetic-v2".into()),
+                ("title", "Synthetic earlier note".into()),
+                ("version", 2.into()),
+                ("version_date", "2026-12-01".into()),
+                ("doi", "10.9999/synthetic-v2".into()),
+            ])]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn result_ids_never_supply_missing_source() -> Result<()> {
+        let mut current = note("arxiv-2601.00001", &[]);
+        current["request"]["inputs"] = object([("result_id", "arxiv-2601.00001".into())]);
+        let inv = inventory("arxiv-2601.00001", vec![current, note("other", &[])])?;
+        assert_eq!(inv["scope"], "input IDs only");
+        assert!(array(&inv["entries"]).is_empty());
+        Ok(())
     }
 
     #[test]
@@ -677,8 +794,8 @@ mod tests {
         let mut other = note("other", &[]);
         other["request"]["inputs"]["paper_id"] = " FiXtUrE ".into();
         assert_eq!(
-            keys(&note("mine", &[]), &Value::Null),
-            keys(&other, &Value::Null)
+            request_keys(&note("mine", &[]), &Value::Null),
+            request_keys(&other, &Value::Null)
         );
     }
 

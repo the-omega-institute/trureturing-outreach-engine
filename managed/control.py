@@ -1836,8 +1836,9 @@ mailbox observation follow the same registry_patch contract.
        or (row['kind']=='research' and effective_inputs(context).get('mailbox_observation'))) else '')+(
         '\n'+capacity_line+'\n' if capacity_line else '')+'''TASK:
 '''+connection+canonical(row['request'])+(
-        '\nCOORDINATOR-RESOLVED SIBLING INVENTORY (read-only ledger snapshot; request remains immutable):\n'
-        +canonical(row['data']['sibling_inventory']) if row['kind']=='shortnote' and 'sibling_inventory' in row.get('data',{}) else '')+(
+        note_revisions.sibling_inventory_prompt(row['data']['sibling_inventory'],
+                                               context.get('data', {}).get('sibling_inventory', {}).get('scope'))
+        if row['kind']=='shortnote' and 'sibling_inventory' in row.get('data',{}) else '')+(
         '\nCOORDINATOR-RESOLVED note_bindings (read-only ledger snapshot; request remains immutable):\n'
         +canonical(row['data']['note_bindings']) if row['kind'] in {'reply','firstcontact','mathesis'} and 'note_bindings' in row.get('data',{}) else '')+(
         '\nCOORDINATOR-RESOLVED THREAD INPUTS (verified Graph read; request remains immutable):\n'

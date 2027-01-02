@@ -1,10 +1,11 @@
 """Synthetic dispatch context binds note citations without reading snapshots."""
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -142,6 +143,365 @@ class NoteBindingsTests(GroupFixture, unittest.TestCase):
         self.assertEqual(inventory['entries'][0]['task_id'], note['id'])
         self.assertTrue(inventory['entries'][0]['pinned'])
         self.assertNotIn('reason', inventory['entries'][0])
+
+    def firstcontact(self, note, name='firstcontact-fixture', owner='contact-fixture', *, pipeline=True):
+        value = request(name, owner, 'firstcontact')
+        link = {'task_id': note['id'], 'result_hash': digest(note['data']['result'])}
+        value['inputs'] = {'owner_ids': [], 'private_context': 'private-correspondence'}
+        if pipeline:
+            value['inputs']['pipeline'] = {'note_task_id': link['task_id'],
+                                           'note_result_hash': link['result_hash']}
+        else:
+            value['inputs']['note_sources'] = [link]
+        row = self.ledger.tasks.add(value)
+        return self.ledger.tasks.update(row['id'], row['revision'], 'verified', {
+            'sent_receipt': {'remote_id': 'sent-fixture', 'evidence_ref': 'graph:sent:synthetic-message'},
+            'result': {'packet': {'body': 'private-correspondence'}},
+            'thread_inputs': {'thread': [{'body': 'private-correspondence'}]},
+            'mailbox_history': {'messages': [{'body': 'private-correspondence'}]}})
+
+    def test_reply_and_successor_pin_all_sent_firstcontact_notes_without_contact_owners(self):
+        notes = [self.passed('sent-note-' + str(i), 'result-fixture-' + str(i)) for i in range(2)]
+        for i, note in enumerate(notes):
+            note['request']['inputs']['owner_ids'] = []
+            self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+                                         (canonical(note['request']), note['id']))
+            self.firstcontact(note, 'sent-firstcontact-' + str(i), pipeline=bool(i))
+        parent = self.ledger.tasks.add(request('reply-original', 'contact-fixture', 'reply'))
+        parent = self.ledger.tasks.update(parent['id'], parent['revision'], 'revising',
+                                           {'result': {'outcome': 'hold'}})
+        successor = request('reply-successor', 'contact-fixture', 'reply')
+        successor['inputs']['automation_parent'] = {
+            'task_id': parent['id'], 'result_hash': digest(parent['data']['result']), 'purpose': 'revision'}
+        successor = self.ledger.tasks.add(successor)
+        captured = []
+        native = source_notes.call_native
+
+        def inspect(value, **kwargs):
+            captured.append(value)
+            return native(value, **kwargs)
+
+        changes = self.ledger.tasks.db.total_changes
+        self.ledger.tasks.db.execute('PRAGMA query_only=ON')
+        try:
+            with patch.object(source_notes, 'call_native', side_effect=inspect):
+                for row in (parent, successor):
+                    entries = source_notes.note_bindings(self.ledger.tasks, row['id'])['entries']
+                    self.assertEqual([(e['task_id'], e['result_hash']) for e in entries],
+                                     [(n['id'], digest(n['data']['result'])) for n in notes])
+                    self.assertTrue(all(e['pinned'] and 'reason' not in e for e in entries))
+        finally:
+            self.ledger.tasks.db.execute('PRAGMA query_only=OFF')
+        self.assertEqual(self.ledger.tasks.db.total_changes, changes)
+        self.assertNotIn('private-correspondence', canonical(captured))
+
+    def test_firstcontact_recipient_match_uses_only_reply_correspondent(self):
+        note = self.passed(owner='result-fixture')
+        fc = self.firstcontact(note)
+        reply = self.ledger.tasks.add(request('reply-fixture', 'other-contact', 'reply'))
+        for fc_inputs, reply_inputs, reply_data, expected in (
+                ({'owner_ids': ['other-contact']}, {}, {}, [note['id']]),
+                ({}, {'owner_ids': ['contact-fixture']}, {}, []),
+                ({}, {}, {'thread_inputs': {'owner_ids': ['contact-fixture']}}, []),
+                ({}, {'thread_id': 'registry-fixture', 'thread_ref': {'thread_id': 'registry-fixture'},
+                      'thread_record': {'id': 'registry-fixture'}},
+                 {'thread_inputs': {'thread_id': 'registry-fixture'}}, [])):
+            with self.subTest(fc_inputs=fc_inputs, reply_inputs=reply_inputs, reply_data=reply_data):
+                self.ledger.tasks.db.execute('UPDATE tasks SET request=?,data=? WHERE id=?',
+                    (canonical({**fc['request'], 'inputs': {**fc['request']['inputs'], **fc_inputs}}),
+                     canonical({**fc['data'], 'draft_receipt': {'conversationId': 'registry-fixture'}}), fc['id']))
+                self.ledger.tasks.db.execute('UPDATE tasks SET request=?,data=? WHERE id=?',
+                    (canonical({**reply['request'], 'inputs': reply_inputs}), canonical(reply_data), reply['id']))
+                entries = source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries']
+                self.assertEqual([e['task_id'] for e in entries], expected)
+
+    def test_shared_cc_participant_does_not_pin_another_correspondents_note(self):
+        notes = [self.passed('note-p1', 'result-p1'), self.passed('note-p2', 'result-p2')]
+        for name, owner, owners, note in (
+                ('fc-1', 'contact-a', ['contact-a', 'contact-b'], notes[0]),
+                ('fc-2', 'contact-c', ['contact-b', 'contact-c'], notes[1])):
+            fc = self.firstcontact(note, name, owner)
+            self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+                (canonical({**fc['request'], 'inputs': {**fc['request']['inputs'], 'owner_ids': owners}}), fc['id']))
+        value = request('reply-c', 'contact-c', 'reply')
+        value['inputs']['owner_ids'] = ['contact-b', 'contact-c']
+        reply = self.ledger.tasks.add(value)
+        self.ledger.tasks.update(reply['id'], reply['revision'], reply['state'],
+                                  {'thread_inputs': {'owner_ids': ['contact-b', 'contact-c']}})
+        entries = source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries']
+        self.assertEqual([e['task_id'] for e in entries], ['note-p2'])
+        self.assertTrue(entries[0]['pinned'])
+
+    def test_sent_firstcontact_keeps_unchanged_pin_and_revised_exact_pass_head(self):
+        for owner in ('contact-fixture', 'result-fixture'):
+            with self.subTest(owner=owner):
+                note = self.passed('note-' + owner, owner)
+                self.firstcontact(note, 'fc-' + owner)
+                reply = self.ledger.tasks.add(request('reply-' + owner, 'contact-fixture', 'reply'))
+                entries = source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries']
+                entry = next(e for e in entries if e['task_id'] == note['id'])
+                self.assertTrue(entry['pinned'])
+                self.assertEqual(entry['result_hash'], digest(note['data']['result']))
+                data = note['data']
+                data['result']['headline'] = 'Revised synthetic checked result'
+                data['review']['binding']['result_hash'] = digest(data['result'])
+                self.ledger.tasks.update(note['id'], note['revision'], note['state'], data)
+                entries = source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries']
+                entries = [e for e in entries if e['task_id'] == note['id']]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]['result_hash'], digest(data['result']))
+                self.assertNotIn('pinned', entries[0])
+                self.assertNotIn('reason', entries[0])
+
+    def test_sent_firstcontact_projects_cited_result_sources_and_counts_bad_elements(self):
+        note = self.passed(owner='result-fixture')
+        fc = self.firstcontact(note)
+        value = {**fc['request'], 'inputs': {
+            'note_sources': [None, 'private-correspondence'],
+            'pipeline': {'note_task_id': note['id'], 'note_result_hash': '0' * 64}}}
+        data = {**fc['data'], 'result': {'note_sources': [17, {'task_id': note['id'],
+                    'result_hash': digest(note['data']['result'])}], 'packet': {'body': 'private-correspondence'}}}
+        self.ledger.tasks.db.execute('UPDATE tasks SET request=?,data=? WHERE id=?',
+                                     (canonical(value), canonical(data), fc['id']))
+        reply = self.ledger.tasks.add(request('reply-fixture', fc['owner'], 'reply'))
+        captured = []
+        native = source_notes.call_native
+
+        def inspect(value, **kwargs):
+            captured.append(value)
+            return native(value, **kwargs)
+
+        with redirect_stderr(StringIO()) as log, patch.object(source_notes, 'call_native', side_effect=inspect):
+            inventory = source_notes.note_bindings(self.ledger.tasks, reply['id'])
+        self.assertEqual([e['task_id'] for e in inventory['entries']], [note['id']])
+        self.assertTrue(inventory['entries'][0]['pinned'])
+        self.assertEqual(inventory['omitted'], 3)
+        self.assertEqual(log.getvalue(), 'note-bindings skipped=3\n')
+        self.assertNotIn('private-correspondence', canonical(captured))
+
+    def test_explicit_malformed_note_sources_make_inventory_unavailable(self):
+        note = self.passed()
+        value = request('reply-fixture', note['owner'], 'reply')
+        reply = self.ledger.tasks.add(value)
+        link = {'task_id': note['id'], 'result_hash': digest(note['data']['result'])}
+        for malformed in (None, 17, 'synthetic-invalid-link', []):
+            with self.subTest(malformed=malformed), redirect_stderr(StringIO()) as log:
+                value['inputs']['note_sources'] = [link, malformed]
+                self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?',
+                                             (canonical(value), reply['id']))
+                self.assertEqual(source_notes.note_bindings(self.ledger.tasks, reply['id']), UNAVAILABLE)
+                self.assertEqual(log.getvalue(), 'note-bindings unavailable=1\n')
+
+    def test_historical_malformed_note_sources_are_skipped_and_counted(self):
+        note = self.passed(owner='result-fixture')
+        fc = self.firstcontact(note)
+        reply = self.ledger.tasks.add(request('reply-fixture', fc['owner'], 'reply'))
+        inputs = {'note_sources': [None, 17, 'synthetic-invalid-link',
+                                  {'task_id': note['id'], 'result_hash': digest(note['data']['result'])}]}
+        for mode in ('firstcontact', 'sent-conversion', 'current-conversion'):
+            with self.subTest(mode=mode), redirect_stderr(StringIO()) as log:
+                kind = 'firstcontact' if mode == 'firstcontact' else 'reply'
+                value = {**fc['request'], 'kind': kind,
+                         'inputs': inputs if kind == 'firstcontact' else {'converted_firstcontact': inputs}}
+                data = {} if mode == 'current-conversion' else fc['data']
+                self.ledger.tasks.db.execute('UPDATE tasks SET kind=?,request=?,data=? WHERE id=?',
+                                             (kind, canonical(value), canonical(data), fc['id']))
+                task_id = fc['id'] if mode == 'current-conversion' else reply['id']
+                inventory = source_notes.note_bindings(self.ledger.tasks, task_id)
+                self.assertEqual([e['task_id'] for e in inventory['entries']], [note['id']])
+                self.assertTrue(inventory['entries'][0]['pinned'])
+                self.assertNotIn('reason', inventory['entries'][0])
+                self.assertEqual(inventory['omitted'], 3)
+                self.assertEqual(log.getvalue(), 'note-bindings skipped=3\n')
+
+    def test_explicit_stale_pin_prevents_duplicate_historical_exact_link(self):
+        note = self.passed(owner='result-fixture')
+        fc = self.firstcontact(note)
+        value = request('reply-fixture', fc['owner'], 'reply')
+        value['inputs'].update(
+            note_sources=[{'task_id': note['id'], 'result_hash': '0' * 64}],
+            converted_firstcontact=fc['request']['inputs'])
+        reply = self.ledger.tasks.add(value)
+        inventory = source_notes.note_bindings(self.ledger.tasks, reply['id'])
+        self.assertEqual(inventory['entries'], [{'task_id': note['id'], 'result_hash': '0' * 64,
+                                                'reason': 'source-changed', 'pinned': True}])
+        self.assertEqual(inventory['omitted'], 0)
+
+    def test_sent_converted_firstcontact_and_current_conversion_project_nested_pipeline(self):
+        note = self.passed(owner='result-fixture')
+        fc = self.firstcontact(note)
+        converted = {'to': ['contact-fixture@example.invalid'], 'cc': [],
+                     'pipeline': fc['request']['inputs']['pipeline']}
+        value = {**fc['request'], 'kind': 'reply',
+                 'inputs': {'owner_ids': [fc['owner'], 'other-contact'], 'converted_firstcontact': converted}}
+        self.ledger.tasks.db.execute('UPDATE tasks SET kind=?,request=? WHERE id=?',
+                                     ('reply', canonical(value), fc['id']))
+        # Registered thread participants are not recipients of the conversion.
+        for owner, expected in ((fc['owner'], [note['id']]), ('other-contact', [])):
+            reply = self.ledger.tasks.add(request('reply-' + owner, owner, 'reply'))
+            captured = []
+            native = source_notes.call_native
+
+            def inspect(value, **kwargs):
+                captured.append(value)
+                return native(value, **kwargs)
+
+            with patch.object(source_notes, 'call_native', side_effect=inspect):
+                entries = source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries']
+            self.assertEqual([e['task_id'] for e in entries], expected)
+            if expected:
+                self.assertTrue(entries[0]['pinned'])
+            else:
+                self.assertNotIn(fc['id'], [row['id'] for row in captured[0]['tasks']])
+        # The conversion itself has the frozen pipeline before any mail is sent.
+        self.ledger.tasks.db.execute('UPDATE tasks SET data=? WHERE id=?', ('{}', fc['id']))
+        entries = source_notes.note_bindings(self.ledger.tasks, fc['id'])['entries']
+        self.assertEqual([e['task_id'] for e in entries], [note['id']])
+        self.assertTrue(entries[0]['pinned'])
+        reply = self.ledger.tasks.add(request('reply-unsent', 'other-contact', 'reply'))
+        self.assertEqual(source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries'], [])
+
+    def test_current_conversion_keeps_unchanged_pin_and_revised_exact_pass_head(self):
+        for owner in ('contact-fixture', 'result-fixture'):
+            for link_kind in ('pipeline', 'note_sources'):
+                with self.subTest(owner=owner, link_kind=link_kind):
+                    name = owner + '-' + link_kind
+                    note = self.passed('note-' + name, owner)
+                    fc = self.firstcontact(note, 'fc-' + name, pipeline=link_kind == 'pipeline')
+                    value = request('converted-' + name, 'contact-fixture', 'reply')
+                    value['inputs']['converted_firstcontact'] = fc['request']['inputs']
+                    reply = self.ledger.tasks.add(value)
+
+                    def entries():
+                        return [e for e in source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries']
+                                if e['task_id'] == note['id']]
+
+                    # No sent receipt is needed for the current conversion.
+                    self.ledger.tasks.db.execute('UPDATE tasks SET data=? WHERE id=?', ('{}', fc['id']))
+                    unchanged = entries()
+                    self.assertEqual(len(unchanged), 1)
+                    self.assertTrue(unchanged[0]['pinned'])
+                    self.assertEqual(unchanged[0]['result_hash'], digest(note['data']['result']))
+                    self.assertNotIn('reason', unchanged[0])
+                    data = note['data']
+                    data['result']['headline'] = 'Revised synthetic checked result'
+                    data['review']['binding']['result_hash'] = digest(data['result'])
+                    note = self.ledger.tasks.update(note['id'], note['revision'], note['state'], data)
+                    revised = entries()
+                    self.assertEqual(len(revised), 1)
+                    self.assertEqual(revised[0]['result_hash'], digest(data['result']))
+                    self.assertNotIn('pinned', revised[0])
+                    self.assertNotIn('reason', revised[0])
+                    # Relevance cannot bypass an exact current PASS.
+                    data['review']['binding']['result_hash'] = '0' * 64
+                    self.ledger.tasks.update(note['id'], note['revision'], note['state'], data)
+                    self.assertEqual(entries(), [])
+
+    def test_conversion_sql_projects_only_note_inputs_before_python_decode(self):
+        note = self.passed(owner='result-fixture')
+        fc = self.firstcontact(note)
+        value = {**fc['request'], 'kind': 'reply', 'inputs': {'converted_firstcontact': {
+            'to': ['private-recipient@example.invalid'], 'cc': [],
+            'excluded_recipients': [{'name': 'private-excluded-fixture'}],
+            'pipeline': fc['request']['inputs']['pipeline']}}}
+        self.ledger.tasks.db.execute('UPDATE tasks SET kind=?,request=? WHERE id=?',
+                                     ('reply', canonical(value), fc['id']))
+        reply = self.ledger.tasks.add(request('reply-fixture', fc['owner'], 'reply'))
+        statements = []
+        db = self.ledger.tasks.db
+
+        def execute(sql, *args):
+            cursor = db.execute(sql, *args)
+            if 'WITH candidates AS MATERIALIZED' in sql or 'FROM tasks WHERE id=?' in sql:
+                rows = cursor.fetchall()
+                statements.append(sql)
+                for row in rows:
+                    for item in row:
+                        if isinstance(item, str):
+                            self.assertNotIn('private-recipient', item)
+                            self.assertNotIn('private-excluded-fixture', item)
+                return db.execute(sql, *args)
+            return cursor
+
+        tasks = SimpleNamespace(db=SimpleNamespace(execute=execute))
+        for task_id in (reply['id'], fc['id']):
+            inventory = source_notes.note_bindings(tasks, task_id)
+            self.assertEqual([e['task_id'] for e in inventory['entries']], [note['id']])
+            self.assertTrue(inventory['entries'][0]['pinned'])
+        self.assertTrue(statements)
+
+    def test_unrelated_reply_requests_are_not_json_parsed(self):
+        note = self.passed(owner='result-fixture')
+        self.firstcontact(note)
+        other = self.ledger.tasks.add(request('unrelated-reply', 'other-contact', 'reply'))
+        payload = canonical({**other['request'], 'inputs': {'synthetic-large-request': 'x' * 150_000}})
+        self.ledger.tasks.db.execute('UPDATE tasks SET request=? WHERE id=?', (payload, other['id']))
+        reply = self.ledger.tasks.add(request('reply-fixture', 'contact-fixture', 'reply'))
+        checked = []
+        with closing(sqlite3.connect(':memory:')) as json_db:
+            def json_valid(value):
+                checked.append(value == payload)
+                return json_db.execute('SELECT json_valid(?)', (value,)).fetchone()[0]
+
+            db = self.ledger.tasks.db
+            db.create_function('checked_json_valid', 1, json_valid)
+            try:
+                tasks = SimpleNamespace(db=SimpleNamespace(execute=lambda sql, *args:
+                    db.execute(sql.replace('json_valid(', 'checked_json_valid('), *args)))
+                inventory = source_notes.note_bindings(tasks, reply['id'])
+            finally:
+                db.create_function('checked_json_valid', 1, None)
+        self.assertEqual([e['task_id'] for e in inventory['entries']], [note['id']])
+        self.assertTrue(checked)
+        self.assertFalse(any(checked), 'An unrelated reply request reached JSON validation')
+
+    def test_only_reply_projects_firstcontacts_and_filters_before_data_reads(self):
+        note = self.passed(owner='result-fixture')
+        self.firstcontact(note)
+        unmatched = self.firstcontact(note, 'unrelated-fc', 'other-contact')
+        # An unrelated payload must never reach JSON extraction or the native port.
+        self.ledger.tasks.db.execute('UPDATE tasks SET data=? WHERE id=?',
+                                     ('{"result":{"note_sources":["private-correspondence"]}}', unmatched['id']))
+        native = source_notes.call_native
+        for kind in ('reply', 'firstcontact', 'mathesis'):
+            row = self.ledger.tasks.add(request(kind + '-query', 'contact-fixture', kind))
+            captured, statements = [], []
+
+            def inspect(value, **kwargs):
+                captured.append(value)
+                return native(value, **kwargs)
+
+            self.ledger.tasks.db.set_trace_callback(statements.append)
+            try:
+                with patch.object(source_notes, 'call_native', side_effect=inspect):
+                    inventory = source_notes.note_bindings(self.ledger.tasks, row['id'])
+            finally:
+                self.ledger.tasks.db.set_trace_callback(None)
+            self.assertNotEqual(inventory['scope'], 'unavailable')
+            projected = [r['id'] for r in captured[0]['tasks'] if r['kind'] == 'firstcontact']
+            self.assertEqual(projected, ['firstcontact-fixture'] if kind == 'reply' else [])
+            self.assertEqual(any('WITH candidates AS MATERIALIZED' in q for q in statements), kind == 'reply')
+            self.assertNotIn('private-correspondence', canonical(captured))
+
+    def test_firstcontact_pins_require_sent_proof_correspondent_and_exact_note_pass(self):
+        note = self.passed(owner='result-fixture')
+        fc = self.firstcontact(note)
+        reply = self.ledger.tasks.add(request('reply-fixture', fc['owner'], 'reply'))
+        for state, owner, receipt in (
+                ('queued', fc['owner'], None), ('failed', fc['owner'], None),
+                ('verified', fc['owner'], None), ('owner-draft', fc['owner'], {}),
+                ('failed', fc['owner'], {'remote_id': 'attempt-only'}),
+                ('verified', 'other-contact', fc['data']['sent_receipt'])):
+            with self.subTest(state=state, owner=owner, receipt=receipt):
+                self.ledger.tasks.db.execute('UPDATE tasks SET state=?,owner=?,data=? WHERE id=?',
+                    (state, owner, canonical({**fc['data'], 'sent_receipt': receipt}), fc['id']))
+                self.assertEqual(source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries'], [])
+        self.ledger.tasks.db.execute('UPDATE tasks SET state=?,owner=?,data=? WHERE id=?',
+                                     (fc['state'], fc['owner'], canonical(fc['data']), fc['id']))
+        data = note['data']
+        data['review']['binding']['result_hash'] = '0' * 64
+        self.ledger.tasks.update(note['id'], note['revision'], note['state'], data)
+        self.assertEqual(source_notes.note_bindings(self.ledger.tasks, reply['id'])['entries'], [])
 
     def test_pins_keep_source_link_order_and_report_stale_missing_and_ineligible(self):
         notes = [self.passed('pin-' + str(i), 'result-r' + str(i)) for i in range(4)]
